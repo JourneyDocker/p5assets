@@ -1067,7 +1067,7 @@ function renderChips() {
     chip(T("Alle fehlenden"), "missing", cnt.missing - (hideUnreleased() ? cnt.unreleased_missing || 0 : 0), T("Alles, was ein Poster oder eine Staffel braucht – auch Titel, die nur Sonarr/Radarr kennen und in Plex noch nicht sind")),
     chip(T("Schwache Poster"), "weak", cnt.weak, T("Bilder, die zu schmal sind oder nicht das Seitenverhältnis 2:3 haben (Schwellwerte wählst du selbst)")),
     cnt.watch > 0 || S.filter === "watch" ? chip(T("Später suchen"), "watch", cnt.watch, T("Titel, bei denen du auf ein besseres Poster wartest (z. B. ein Textless-Poster): p5assets schaut täglich nach und meldet neue")) : null,
-    cnt.collections > 0 || S.filter === "collections" ? chip(T("Collections"), "collections", cnt.collections, T("Alle Plex-Collections (Filmreihen) dieser Welt: ansehen, bearbeiten und alle Filme in einem Look bauen")) : null,
+    cnt.collections > 0 || S.filter === "collections" ? chip(T("Collections"), "collections", cnt.collections, T("Alle Plex-Collections dieser Welt: ansehen, bearbeiten und alle Titel in einem Look bauen")) : null,
     S.filter === "weak" ? weakOptions() : null,
     S.filter === "missing" ? [
       h("label", { class: "chip" + (hideUnreleased() ? " on" : ""), title: T("Titel, die Sonarr/Radarr kennen und die noch nicht erschienen sind, in dieser Liste ausblenden"), style: "display:inline-flex;gap:8px;align-items:center;cursor:pointer" },
@@ -1090,10 +1090,10 @@ function setLetter(l, fromBottom) {
 }
 
 /** A–Z bar above and below the grid (only tab "Alle", only for big lists, hidden while a search is active). */
-/** Collections tab: sorted by name, filtered by state ("Fehlend": poster of the collection and/or posters of its films) and by first letter. */
+/** Collections tab: sorted by name, filtered by state ("Fehlend": poster of the collection and/or posters of its titles) and by first letter. */
 const colLetterOf = t => { const c = (t || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().charAt(0).toUpperCase(); return /[A-Z]/.test(c) ? c : "#"; };
-const colMissingPoster = g => !!(g.poster && !g.poster.exists), colMissingFilms = g => g.with_poster < g.total;
-const COL_FILTERS = [["all", () => true], ["missing", g => colMissingPoster(g) || colMissingFilms(g)], ["poster", colMissingPoster], ["films", colMissingFilms]];
+const colMissingPoster = g => !!(g.poster && !g.poster.exists), colMissingTitles = g => g.with_poster < g.total;
+const COL_FILTERS = [["all", () => true], ["missing", g => colMissingPoster(g) || colMissingTitles(g)], ["poster", colMissingPoster], ["titles", colMissingTitles]];
 function colView() {
   const sorted = [...(S.collections || [])].sort((a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: "base", numeric: true }));
   const pass = (COL_FILTERS.find(f => f[0] === S.colFilter) || COL_FILTERS[0])[1];
@@ -1138,12 +1138,12 @@ function renderGrid() {
   if (S.filter === "collections") {
     S.cards = new Map();
     const v = colView(), all = S.collections || [];
-    const names = { all: T("Alle"), missing: T("Fehlend"), poster: T("Collection-Poster fehlt"), films: T("Filmposter fehlen") };
+    const names = { all: T("Alle"), missing: T("Fehlend"), poster: T("Collection-Poster fehlt"), titles: T("Titelposter fehlen") };
     const bar = all.length ? h("div", { class: "colfilters" }, COL_FILTERS.map(([k, f]) => h("button", { class: "chip" + (S.colFilter === k ? " on" : ""), type: "button",
       onclick: () => { S.colFilter = k; S.colLetter = ""; renderAz(); renderGrid(); } }, names[k], h("small", {}, String(all.filter(f).length))))) : null;
     fill(g, bar, v.list.length ? h("div", { class: "colsgrid" }, v.list.map(collectionTile))
       : all.length ? h("div", { class: "empty" }, h("div", { class: "big term" }, T("[ OK ]")), h("h2", {}, T("Alles vollständig!")), T("Keine Collection passt zu diesem Filter."))
-      : h("div", { class: "empty" }, h("h2", {}, T("Keine Collections gefunden.")), T("Es erscheinen nur Plex-Collections mit mindestens zwei Filmen. Ausgeblendete findest du unter Einstellungen → Bibliotheken.")));
+      : h("div", { class: "empty" }, h("h2", {}, T("Keine Collections gefunden.")), T("Es erscheinen nur Plex-Collections mit mindestens zwei Titeln. Ausgeblendete findest du unter Einstellungen → Bibliotheken.")));
     return;
   }
   // cards of unchanged titles are reused (no flicker, no reloading of pictures); only the pictures of dropped cards are cancelled
@@ -1381,7 +1381,8 @@ async function openItem(id) {
           h("div", { class: "hint", style: "margin:2px 0" }, T("Kometa-Ordner: "), h("code", {}, it.folder || "—")),
           (it.mirror_folders || []).length ? h("div", { class: "hint", style: "margin:2px 0" }, T("Zusätzlich gespeichert in: "), it.mirror_folders.map(f => h("code", {}, f)),
             h("span", { class: "tag ok", style: "margin-left:8px", title: T("Coming-Soon-Platzhalter: Poster werden auch im echten Film-Ordner abgelegt") }, T("Coming Soon gespiegelt"))) : null,
-          metaGroups(it, () => editLinks(it, draw))),
+          metaGroups(it, () => editLinks(it, draw)),
+          it.type === "show" ? collectionBoxes(it, close) : null),
       ),
       h("div", { class: "body" },
         !it.folder ? h("div", { class: "status bad" }, T("Für diesen Titel ist kein Ordnername bekannt – Upload nicht möglich.")) : null,
@@ -1701,7 +1702,7 @@ function openCollectionPreview(g, change) {
 function collectionActionList(g, change) {
   const p = g.poster, exists = !!(p && p.exists), cid = g.id;
   const members = g.members.map(m => ({ id: m.id, title: m.title }));
-  const pseudo = { type: "collection", id: cid, title: g.title, first: members[0] };
+  const pseudo = { type: "collection", id: cid, title: g.title, kind: g.kind, first: members[0] };
   const pick = () => chooseCollectionPoster(cid, g.title, np => change(np));
   const search = () => searchOnline(g.members[0], "poster", np => change(np), { collection: pseudo, build: () => g.build(), scopes: collectionScopes(cid, members), heading: `${g.title} – ${T("Collection-Poster")}`,
     apply: async img => { const np = await collectionPosterFromUrl(cid, g.title, img.url); if (np) change(np); } });
@@ -1728,7 +1729,7 @@ function collectionActions(g, box, change, keepPreview) {
 }
 const COLPOSTER_NO_DIR = () => T("Für diese Welt ist kein Collection-Ordner bekannt (Einstellungen → Welten)");
 
-/** A Plex collection: its own poster in front (a dashed card when missing), four of its films fanned out behind. A click opens the collection; the poster has the usual hover menu, and a dropped picture becomes the collection poster. */
+/** A Plex collection: its own poster in front (a dashed card when missing), four of its titles fanned out behind. A click opens the collection; the poster has the usual hover menu, and a dropped picture becomes the collection poster. */
 function collectionTile(g) {
   const shown = g.members.filter(m => m.has_poster).concat(g.members.filter(m => !m.has_poster)).slice(0, 4), mid = (shown.length - 1) / 2;
   const front = h("div", { class: "poster colfront" });
@@ -1759,7 +1760,7 @@ function collectionTile(g) {
     onkeydown: e => { if ((e.key === "Enter" || e.key === " ") && e.target === card) { e.preventDefault(); open(); } } },
     fan,
     h("div", { class: "colinfo" }, h("div", { class: "colname" }, g.title),
-      h("div", { class: "colmeta" }, pl(g.total, "Film", "Filme"), " · ",
+      h("div", { class: "colmeta" }, pl(g.total, g.kind === "show" ? "Serie" : g.kind === "mixed" ? "Titel" : "Film", g.kind === "show" ? "Serien" : g.kind === "mixed" ? "Titel" : "Filme"), " · ",
         h("span", { class: "pill " + (g.with_poster === g.total ? "ok" : "warn") }, g.with_poster === g.total ? T("vollständig ({0})", g.total) : T("{0} von {1} Postern", g.with_poster, g.total))),
       meta));
   makeDropTarget(card, async files => {
@@ -1811,7 +1812,7 @@ function collectionBoxes(it, close) {
         h("b", {}, T("Collection: ") + g.title),
         h("span", { class: "pill " + (g.with_poster === g.total ? "ok" : "warn") }, g.with_poster === g.total ? T("vollständig ({0})", g.total) : T("{0} von {1} Postern", g.with_poster, g.total)),
         h("span", { class: "chev", "aria-hidden": "true" }, "›")),
-      h("button", { class: "btn sm", title: T("Alle Filme dieser Collection in einem Look bauen"), onclick: () => { close(); openCollection(g.id, { build: true, start: it.id }); } }, icon("build", 14), T("Bauen")))));
+      h("button", { class: "btn sm", title: T("Alle Titel dieser Collection in einem Look bauen"), onclick: () => { close(); openCollection(g.id, { build: true, start: it.id }); } }, icon("build", 14), T("Bauen")))));
   }).catch(() => {});
   return box;
 }
@@ -1860,11 +1861,11 @@ async function openCollection(cid, opts = {}) {
         h("div", { class: "grow" }, h("h2", {}, data.title), h("div", { class: "hint", style: "margin:2px 0" }, T("Plex-Collection · "), pill,
       data.poster ? [" · ", h("span", { class: "pill " + (data.poster.exists ? "ok" : "warn"), title: T("Das Poster der Collection selbst (Kometa-Asset im Collection-Ordner)") }, data.poster.exists ? T("Collection-Poster ✓") : T("Collection-Poster fehlt"))] : null))),
       h("div", { class: "body" },
-        h("p", { class: "hint", style: "margin-top:0" }, T("Poster auf eine Kachel ziehen oder anklicken, um es zu ersetzen. Mehrere Dateien, Ordner oder eine ZIP lassen sich über „Poster hochladen“ den Filmen zuordnen.")),
+        h("p", { class: "hint", style: "margin-top:0" }, T("Poster auf eine Kachel ziehen oder anklicken, um es zu ersetzen. Mehrere Dateien, Ordner oder eine ZIP lassen sich über „Poster hochladen“ den Titeln zuordnen.")),
         h("div", { class: "row wrap", style: "margin-bottom:16px" },
           h("button", { class: "btn sm primary", onclick: () => pickFiles(f => importFiles(f, null, reload), true) }, icon("upload", 14), T("Poster hochladen")),
-          h("button", { class: "btn sm", title: T("Alle Filme dieser Collection in einem Look bauen"), onclick: () => startBuilder() }, icon("build", 14), T("Bauen")),
-          h("button", { class: "btn sm", title: T("Diese Collection nicht mehr anzeigen (z. B. eine Sammel-Collection, die keine Filmreihe ist). Wieder einblenden: Einstellungen → Bibliotheken"),
+          h("button", { class: "btn sm", title: T("Alle Titel dieser Collection in einem Look bauen"), onclick: () => startBuilder() }, icon("build", 14), T("Bauen")),
+          h("button", { class: "btn sm", title: T("Diese Collection nicht mehr anzeigen (z. B. eine Sammel-Collection, die keine Reihe ist). Wieder einblenden: Einstellungen → Bibliotheken"),
             onclick: async () => { try { await api("/collections/hidden", { json: { id: cid, hidden: true, title: data.title, count: total } }); S.st.config.hidden_collections = [...(S.st.config.hidden_collections || []), { id: cid, title: data.title, count: total }]; toast(T("Collection ausgeblendet"), "ok"); close(); } catch (e) { toast(e.message, "bad"); } } }, T("Ausblenden"))),
         h("div", { class: "grid colgrid" }, [collectionPosterCard(data, reload), ...data.members.map(m => card(m, onChange, { collectionBuild: () => startBuilder(m.id) }))])));
   }
@@ -2170,14 +2171,14 @@ function posterDropZone(site, it, slot, draw, done, pick) {
 function mediuxPanel(it, slot, draw, done, pick) {
   const coll = it.type === "collection", movie = it.type === "movie" || coll;
   const link = h("a", { class: "btn primary", target: "_blank", rel: "noopener noreferrer", referrerpolicy: "no-referrer", hidden: true }, coll ? T("Collection auf MediUX öffnen ↗") : T("Auf MediUX öffnen ↗"));
-  const filmLink = coll ? h("a", { class: "btn", target: "_blank", rel: "noopener noreferrer", referrerpolicy: "no-referrer", hidden: true, title: T("Falls die Collection auf MediUX keine eigene Seite hat: die Seite des ersten Films") }, T("Ersten Film auf MediUX öffnen ↗")) : null;
+  const filmLink = coll ? h("a", { class: "btn", target: "_blank", rel: "noopener noreferrer", referrerpolicy: "no-referrer", hidden: true, title: T("Falls die Collection auf MediUX keine eigene Seite hat: die Seite des ersten Titels") }, T("Ersten Titel auf MediUX öffnen ↗")) : null;
   const note = h("div", { class: "hint", style: "margin:8px 0 0" }, h("span", { class: "spin" }), T(" Suche die TMDb-Nummer …"));
   (async () => {
     await null;                                                    // let the panel get into the page first
     if (coll) {
       let r = {}; try { r = await api(`/collection-tmdb-id?id=${encodeURIComponent(it.id)}`); } catch { /* no key or no answer */ }
       if (r.id) { link.href = `https://mediux.io/collections/${r.id}`; link.hidden = false; }
-      if (r.film) { filmLink.href = `https://mediux.io/movies/${r.film}`; filmLink.hidden = false; }
+      if (r.film) { filmLink.href = `https://mediux.io/${r.kind === "show" ? "shows" : "movies"}/${r.film}`; filmLink.hidden = false; }
       if (r.id || r.film) note.remove(); else fill(note, T("Für diese Collection ist keine TMDb-Nummer bekannt. Suche sie direkt auf mediux.io."));
       return;
     }
@@ -2230,17 +2231,29 @@ function mediuxPull(it, draw, done) {
     if (!found) return;
     const btn = out.querySelector("button.primary");
     if (btn) btn.disabled = true;
+    const prog = h("div", { class: "hint", style: "margin-top:8px" }, T("Set wird übernommen …"));
+    out.append(prog);
     try {
-      const r = await api(`/items/${it.id}/mediux-set`, { method: "POST", json: { url: found.url } });
-      if (r.written.length) {
-        toast(T("{0} Poster übernommen", r.written.length), "ok");
-        done();
-        if (r.item) draw ? draw(r.item) : loadItems().then(renderGrid);
-        if (r.trash) undoToast(T("Mediux-Set übernommen"), r, draw);
-      }
-      if (r.failed && r.failed.length) toast(T("{0} Poster konnten nicht geladen werden", r.failed.length), "bad");
-      if (!r.written.length && btn) btn.disabled = false;
-    } catch (e) { toast(e.message, "bad"); if (btn) btn.disabled = false; }
+      const start = await api(`/items/${it.id}/mediux-set`, { method: "POST", json: { url: found.url } });
+      prog.textContent = `0 / ${start.total}`;
+      const poll = async () => {
+        let p;
+        try { p = await api(`/items/${it.id}/mediux-set/progress`); }
+        catch (e) { prog.remove(); toast(e.message, "bad"); if (btn) btn.disabled = false; return; }
+        if (p.state === "running") { prog.textContent = `${p.done} / ${p.total}`; setTimeout(poll, 450); return; }
+        prog.remove();
+        if (p.state !== "done") { toast(p.error || T("Import fehlgeschlagen"), "bad"); if (btn) btn.disabled = false; return; }
+        if (p.written && p.written.length) {
+          toast(T("{0} Poster übernommen", p.written.length), "ok");
+          done();
+          if (p.item) draw ? draw(p.item) : loadItems().then(renderGrid);
+          if (p.trash) undoToast(T("Mediux-Set übernommen"), p, draw);
+        }
+        if (p.failed && p.failed.length) toast(T("{0} Poster konnten nicht geladen werden", p.failed.length), "bad");
+        if (!p.written || !p.written.length) { if (btn) btn.disabled = false; }
+      };
+      poll();
+    } catch (e) { prog.remove(); toast(e.message, "bad"); if (btn) btn.disabled = false; }
   };
   load.onclick = show;
   url.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); show(); } };
@@ -2258,8 +2271,9 @@ function posterDbPanel(it, slot, draw, done, pick) {      // pick(img): the post
   const base = (it.arr_folders && it.arr_folders[0]) || it.folder || `${it.title}${it.year ? ` (${it.year})` : ""}`;
   const bare = s => s.replace(/\s*[\{\[][^}\]]*[\}\]]/g, "").replace(/[:"&<>|\\\/*?;]+/g, " ").replace(/\s+/g, " ").trim();   // without {tvdb-…} / [...] and characters a firewall may dislike
   const enc = s => encodeURIComponent(s).replace(/[()!'*]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase());
-  const coll = it.type === "collection";
-  const secSel = coll ? h("select", { "aria-label": T("Bereich"), onchange: () => upd() }, h("option", { value: "collections" }, T("Collections")), h("option", { value: "movies" }, T("Filme"))) : null;
+  const coll = it.type === "collection", showCol = coll && it.kind === "show";
+  const secSel = coll ? h("select", { "aria-label": T("Bereich"), onchange: () => upd() }, h("option", { value: "collections" }, T("Collections")),
+    h("option", { value: showCol ? "shows" : "movies" }, showCol ? T("Serien") : T("Filme"))) : null;
   const section = () => coll ? secSel.value : it.type === "movie" ? "movies" : "shows";
   const term = h("input", { type: "text", value: lsGet("p5tpdbids") === "1" ? base : bare(base), "aria-label": T("Suchbegriff") });
   // no Referer: ThePosterDB's firewall blocked clicks coming from a local address (the same link typed by hand worked)
@@ -2285,7 +2299,7 @@ function posterDbPanel(it, slot, draw, done, pick) {      // pick(img): the post
         : T("Das Set danach über „Set hochladen“ wählen oder einfach in die Serien-Ansicht ziehen: p5assets benennt es Kometa-konform und legt es ab."))),
     h("label", { class: "f" }, coll ? T("Suchbegriff (Name der Collection)") : T("Suchbegriff (englischer Ordnername aus Sonarr/Radarr)")),
     h("div", { class: "row wrap" }, h("div", { class: "grow", style: "min-width:220px" }, term), secSel, link),
-    coll ? h("div", { class: "hint", style: "margin:2px 0 0" }, T("Falls es unter „Collections“ nichts gibt: den Bereich „Filme“ wählen.")) : null,
+    coll ? h("div", { class: "hint", style: "margin:2px 0 0" }, showCol ? T("Falls es unter „Collections“ nichts gibt: den Bereich „Serien“ wählen.") : T("Falls es unter „Collections“ nichts gibt: den Bereich „Filme“ wählen.")) : null,
     h("div", { class: "row", style: "margin-top:8px" }, h("div", { class: "grow" }, url), copy),
     h("div", { class: "hint", style: "margin:2px 0 0" }, T("Falls der Button blockiert wird: Link kopieren und in einen neuen Tab einfügen.")),
     coll ? null : h("label", { class: "opt", style: "margin-top:8px" }, ids, h("div", {}, T("Kennung wie {tvdb-123} mitsuchen"), h("small", {}, T("Ohne Kennung (Standard) wird nur „Titel (Jahr)“ gesucht.")))),

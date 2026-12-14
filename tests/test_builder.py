@@ -361,6 +361,85 @@ def test_prune_keeps_collection_looks(store):
     assert builder_store.prune({key}) == 0 and builder_store.prune({"hd-x"}) == 1
 
 
+def test_scan_reads_show_collections_and_ignores_season_members():
+    class FakePlex:
+        async def items(self, section):
+            return [{"ratingKey": "11", "title": "Series One", "Location": [{"path": "/tv/Series One"}]},
+                    {"ratingKey": "12", "title": "Series Two", "Location": [{"path": "/tv/Series Two"}]},
+                    {"ratingKey": "13", "title": "Alone", "Location": [{"path": "/tv/Alone"}]}]
+
+        async def seasons(self, section):
+            return []
+
+        async def collections(self, section):
+            return [{"ratingKey": "900", "title": "Animated Saga"}]
+
+        async def collection_members(self, rating_key):
+            return [{"ratingKey": "11", "type": "show"},
+                    {"ratingKey": "77", "type": "season", "grandparentRatingKey": "11"},
+                    {"ratingKey": "12", "type": "episode", "grandparentRatingKey": "12"},
+                    {"ratingKey": "13", "type": "show"}]
+
+        async def show_locations(self, rating_keys):
+            return {}
+
+    cfg = {"libraries": [{"key": "1", "title": "TV", "type": "show", "enabled": True, "world": "hd"}]}
+    warnings: list = []
+    items = asyncio.run(scanner._plex_items(cfg, {"id": "hd", "name": "HD"}, FakePlex(), warnings))
+    by_key = {i["rating_key"]: i for i in items}
+    assert by_key["11"]["collections"] == [{"id": "1:900", "title": "Animated Saga"}]
+    assert by_key["13"]["collections"] == [{"id": "1:900", "title": "Animated Saga"}]
+    assert by_key["12"]["collections"] == []          # a collection made of seasons / episodes is not the collection of these series
+    assert warnings == []
+
+
+def test_show_collections_are_listed_and_searchable(store, monkeypatch):
+    col = [{"id": "2:88", "title": "Animated Saga"}]
+    shows = [_film(1, "Series One", 2001, col), _film(2, "Series Two", 2003, col, poster=False)]
+    for s in shows:
+        s.update(type="show", library_title="TV", seasons=[])
+    monkeypatch.setitem(scanner.STATE, "items", shows)
+    world = {"id": "hd", "name": "HD", "assets_path": "/nonexistent", "languages": ["xx", "en"]}
+    monkeypatch.setattr(main, "_world", lambda w=None: world)
+    monkeypatch.setattr(main, "_hidden_collections", lambda: frozenset())
+    monkeypatch.setattr(main.config, "get", lambda: {"worlds": [world], "apis": {"tmdb": "k", "tvdb": "", "fanart": ""}, "assets": {"convert_to_jpg": False, "asset_folders": "", "mirror": False}})
+    c = TestClient(main.app)
+    over = c.get("/api/collections", params={"world": "hd"}).json()["collections"]
+    assert over[0]["kind"] == "show" and over[0]["total"] == 2 and over[0]["with_poster"] == 1
+    assert c.get("/api/collection", params={"id": "2:88"}).json()["kind"] == "show"
+    assert c.get("/api/items", params={"world": "hd"}).json()["stats"]["counts"]["collections"] == 1
+    hit = [o for o in c.get("/api/slots", params={"world": "hd", "q": "animated"}).json() if o.get("collection")]
+    assert hit and hit[0]["collection_id"] == "2:88"
+
+    # TMDb has no collection posters for shows: the search says "nothing" instead of looking up the shows as movies
+    seen = {}
+
+    async def fake_search(apis, titles, order=None, kind="movie"):
+        seen["kind"] = kind
+        return {"images": [], "providers": [], "languages": [], "errors": {}}
+    monkeypatch.setattr(main.providers, "search_collection", fake_search)
+    assert c.get("/api/collection-search", params={"id": "2:88"}).json()["images"] == [] and seen["kind"] == "show"
+
+    async def no_collection(*a, **k):
+        raise AssertionError("TMDb has no collection for shows")
+    found = {}
+
+    async def fake_find(key, ids, kind, title, year):
+        found["kind"] = kind
+        return "99"
+    monkeypatch.setattr(main.providers, "tmdb_collection_id", no_collection)
+    monkeypatch.setattr(main.providers, "tmdb_find_id", fake_find)
+    assert c.get("/api/collection-tmdb-id", params={"id": "2:88"}).json() == {"id": None, "film": "99", "kind": "show"} and found["kind"] == "show"
+
+
+def test_search_collection_for_shows_does_not_ask_tmdb(monkeypatch):
+    async def boom(*a, **k):
+        raise AssertionError("TMDb must not be asked for a show collection")
+    monkeypatch.setattr(providers, "tmdb_find_id", boom)
+    res = asyncio.run(providers.search_collection({"tmdb": "k"}, [{"ids": {"tmdb": "1"}, "title": "S", "year": 2000}], ["en"], "show"))
+    assert res["images"] == [] and res["providers"][0]["state"] == "ok"
+
+
 # ------------------------------------------------- collection posters (assets) ---
 from app import collection_assets
 
@@ -521,7 +600,7 @@ def test_collection_poster_download_and_tmdb_number(tmp_path, monkeypatch):
         return "99"
     monkeypatch.setattr(main.providers, "tmdb_collection_id", fake_cid)
     monkeypatch.setattr(main.providers, "tmdb_find_id", fake_find)
-    assert c.get("/api/collection-tmdb-id", params={"id": "1:77"}).json() == {"id": "4242", "film": "99"}
+    assert c.get("/api/collection-tmdb-id", params={"id": "1:77"}).json() == {"id": "4242", "film": "99", "kind": "movie"}
 
 
 def test_plex_pictures_in_every_form(tmp_path, monkeypatch):

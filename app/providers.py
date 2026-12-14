@@ -139,12 +139,15 @@ async def tmdb_preview(key: str, kind: str, ids: dict, title: str, year: int | N
     return f"{TMDB_IMG}w185{path}" if path else None
 
 
-async def search_collection(apis: dict, movies: list[dict], order: list[str] | None = None) -> dict:
-    """Posters of a Plex collection from TMDb (same shape as ``search``); movies = [{ids, title, year}] of its films, the first one TMDb knows is used."""
+async def search_collection(apis: dict, movies: list[dict], order: list[str] | None = None, kind: str = "movie") -> dict:
+    """Posters of a Plex collection from TMDb (same shape as ``search``); movies = [{ids, title, year}] of its titles, the first one TMDb knows is used.
+    TMDb only has collections for movies: a show collection has no collection posters there (the sites and Plex still work)."""
     order = order or langs.DEFAULT_ORDER
     status = {"TMDb": {"name": "TMDb", "state": "nokey", "count": 0, "error": None}}
     tasks: dict[str, object] = {}
-    if apis.get("tmdb"):
+    if apis.get("tmdb") and kind != "movie":
+        status["TMDb"].update(state="ok")
+    elif apis.get("tmdb"):
         for m in movies:
             try:
                 tid = await tmdb_find_id(apis["tmdb"], m["ids"], "movie", m["title"], m["year"])

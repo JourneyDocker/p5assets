@@ -58,6 +58,16 @@ def test_index_learns_a_new_id_folder_without_a_rescan(tmp_path):
     assert index.slots("Heat (1995) [tmdb-949]")["poster"] == target
 
 
+def test_find_dir_sees_a_folder_created_after_the_scan(tmp_path):
+    (tmp_path / "Filme" / "Old (1999)").mkdir(parents=True)
+    index = kometa.AssetIndex(tmp_path, True, 3)
+    (tmp_path / "Filme" / "New (2020)").mkdir()                    # created outside p5assets since the scan
+    assert index.find_dir("New (2020)") == tmp_path / "Filme" / "New (2020)"
+    assert index.knows("New (2020)")
+    assert index.find_dir("Nope (2021)") is None
+    assert kometa.AssetIndex(tmp_path, False, 3).find_dir("Filme") is None
+
+
 def test_index_reads_flat_id_stems(tmp_path):
     (tmp_path / "Heat (1995) [tmdb-949].jpg").write_bytes(b"x")
     index = kometa.AssetIndex(tmp_path, False, 3)

@@ -117,6 +117,14 @@ def _ids_keys(item: dict) -> list[tuple]:
     return [(item["type"], k, v) for k, v in item["ids"].items() if v]
 
 
+def _collection_member(lib_type: str, member: dict) -> str:
+    """The rating key of the title a collection entry belongs to. A show collection can also hold seasons or episodes;
+    only the shows themselves count (a collection of "Season 1"s is not the collection of these series)."""
+    if lib_type == "show" and member.get("type") not in (None, "show"):
+        return ""
+    return str(member["ratingKey"]) if member.get("ratingKey") else ""
+
+
 async def _plex_items(cfg: dict, world: dict, plex: Plex, warnings: list[str]) -> list[dict]:
     items: list[dict] = []
     for lib in cfg["libraries"]:
@@ -139,11 +147,17 @@ async def _plex_items(cfg: dict, world: dict, plex: Plex, warnings: list[str]) -
                 STATE["progress"] = ["{0}: lese Pfade ({1}) …", world["name"], lib["title"]]
                 locations = await plex.show_locations(need)
         in_collection: dict[str, list[dict]] = {}
-        if lib["type"] == "movie":     # what Plex shows as collections (optional: a failure only costs the collection overview)
+        if lib["type"] in ("movie", "show"):     # what Plex shows as collections (optional: a failure only costs the collection overview)
             try:
                 for c in await plex.collections(lib["key"]):
                     for member in await plex.collection_members(str(c["ratingKey"])):
-                        in_collection.setdefault(member, []).append({"id": f"{lib['key']}:{c['ratingKey']}", "title": c.get("title", "")})
+                        rk = _collection_member(lib["type"], member)
+                        if not rk:
+                            continue
+                        own = in_collection.setdefault(rk, [])
+                        entry = {"id": f"{lib['key']}:{c['ratingKey']}", "title": c.get("title", "")}
+                        if entry not in own:
+                            own.append(entry)
             except PlexError as e:
                 warnings.append(["Collections von „{0}“ nicht gelesen: {1}", lib["title"], str(e)])
         for md in raw:

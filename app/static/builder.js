@@ -1021,10 +1021,10 @@ function openMovieBuilder(it, draw) {
   m.el.querySelector(".modal").classList.add("wide");
   m.el.querySelector(".body").replaceChildren(notes, b);
   // a film of a Plex collection: offer the collection builder (all films in one look), this film preselected
-  collectionsOf(it).then(list => fill(notes, list.map(g => h("div", { class: "blook" }, h("span", {}, T("Teil der Collection „{0}“ ({1} Filme)", g.title, g.total)),
+  collectionsOf(it).then(list => fill(notes, list.map(g => h("div", { class: "blook" }, h("span", {}, T("Teil der Collection „{0}“ ({1} Titel)", g.title, g.total)),
     h("button", { class: "btn sm primary", type: "button", onclick: () => { m.close(); openCollection(g.id, { build: true, start: it.id }); } }, icon("build", 14), T("Collection bauen")))))).catch(() => {});
 }
-/** Collections: the detail view of the collection turns into the build mode, one poster per film (data = the answer of /collection). */
+/** Collections: the detail view of the collection turns into the build mode, one poster per title (data = the answer of /collection). */
 function openCollectionBuilder({ data, drawer, close, back, start }) {
   matrixSwap(() => {
     const slots = data.members.map(m => ({ key: m.id, season: null, label: m.year ? `${m.title} (${m.year})` : m.title, item: m }));
@@ -1033,7 +1033,7 @@ function openCollectionBuilder({ data, drawer, close, back, start }) {
     const pseudo = { id: data.builder_key, title: data.title, type: "collection", slots: {} };
     const b = makeBuilder({ item: pseudo, builderKey: data.builder_key, collection: true, collectionId: data.id, multi: true, start, slots, onSaved: (last, keys) => back(keys), onCancel: () => back() });
     fill(drawer, h("header", {}, h("button", { class: "btn ghost", "aria-label": T("Schließen"), onclick: close }, "✕"),
-      h("div", { class: "grow" }, h("h2", {}, T("Poster bauen – {0}", data.title)), h("div", { class: "hint", style: "margin:2px 0" }, T("Alle Filme der Collection in einem Look: Hintergrund, Logo oder Titel"),
+      h("div", { class: "grow" }, h("h2", {}, T("Poster bauen – {0}", data.title)), h("div", { class: "hint", style: "margin:2px 0" }, T("Alle Titel der Collection in einem Look: Hintergrund, Logo oder Titel"),
         data.poster ? null : [" · ", T("Für das Poster der Collection selbst: Collection-Ordner unter Einstellungen → Welten angeben")]))),
       h("div", { class: "body" }, b));
     drawer.scrollTop = 0;
@@ -1043,9 +1043,13 @@ function openCollectionBuilder({ data, drawer, close, back, start }) {
 function openSeriesBuilder({ it, drawer, close, back, start }) {
   matrixSwap(() => {
     const b = makeBuilder({ item: it, multi: true, start, slots: buildSlotsFor(it), onSaved: item => back(item), onCancel: () => back() });
+    const notes = h("div", { class: "bnotes" });
     fill(drawer, h("header", {}, h("button", { class: "btn ghost", "aria-label": T("Schließen"), onclick: close }, "✕"),
       h("div", { class: "grow" }, h("h2", {}, T("Poster bauen – {0}", it.title)), h("div", { class: "hint", style: "margin:2px 0" }, T("Alle Poster der Serie in einem Look: Hintergrund, Logo oder Titel, Staffeltext")))),
-      h("div", { class: "body" }, b));
+      h("div", { class: "body" }, notes, b));
     drawer.scrollTop = 0;
+    // a series of a Plex collection: offer the collection builder (all titles in one look), this series preselected
+    collectionsOf(it).then(list => fill(notes, list.map(g => h("div", { class: "blook" }, h("span", {}, T("Teil der Collection „{0}“ ({1} Titel)", g.title, g.total)),
+      h("button", { class: "btn sm primary", type: "button", onclick: () => { close(); openCollection(g.id, { build: true, start: it.id }); } }, icon("build", 14), T("Collection bauen")))))).catch(() => {});
   });
 }

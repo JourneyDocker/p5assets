@@ -55,6 +55,28 @@ def test_write_assets_provider_id_suffix_is_opt_in(tmp_path, monkeypatch):
     assert sorted(p.name for p in base.iterdir()) == ["Dune (2021) [tmdb-438631]", "Heat (1995)"]
 
 
+def test_write_assets_finds_a_folder_created_after_the_scan_without_a_rescan(tmp_path, monkeypatch):
+    base = tmp_path / "assets"
+    (base / "Filme" / "Old (1999)").mkdir(parents=True)
+    cfg = {"assets": {"asset_folders": True, "convert_to_jpg": False, "provider_ids": False, "ignore_specials": False}}
+    monkeypatch.setattr(config, "get", lambda: cfg)
+    monkeypatch.setattr(trash, "_root", lambda: tmp_path / "trash")
+    kometa.drop_indexes()
+    kometa.get_index(base, True, 3)                       # the index as of the last scan
+    (base / "Filme" / "New (2020)").mkdir()               # created outside p5assets after that scan
+    real = kometa.get_index
+
+    def no_rescan(root, folders, depth=3, fresh=False):
+        assert not fresh, "write_assets must not walk the whole assets tree"
+        return real(root, folders, depth, fresh)
+
+    monkeypatch.setattr(kometa, "get_index", no_rescan)
+    item = {"id": "hd-1", "world": "hd", "type": "movie", "title": "New", "year": 2020,
+            "folder": "New (2020)", "assets_path": str(base), "search_depth": 3,
+            "ids": {}, "slots": {}, "mirror_folders": []}
+    assert uploads.write_assets(item, ["poster"], _png())[0] == base / "Filme" / "New (2020)" / "poster.png"
+
+
 def test_bad_zip_and_bad_session():
     sid = uploads.new_session()
     with pytest.raises(ValueError):

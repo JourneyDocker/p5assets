@@ -16,6 +16,7 @@ ID of the title (``Heat (1995) [tmdb-949]``), so an ID match still finds them af
 from __future__ import annotations
 
 import difflib
+import os
 import re
 import threading
 import unicodedata
@@ -208,6 +209,32 @@ class AssetIndex:
             if hit:
                 return hit
         return ""
+
+    def find_dir(self, folder_name: str) -> Path | None:
+        """Find a title folder that appeared after the last scan without walking the whole assets tree: the index
+        already knows every container folder, so one listing per container is enough."""
+        if not self.folders or not folder_name:
+            return None
+        key = folder_name.casefold()
+        hit = self.dirs.get(key)
+        if hit:
+            return hit
+        parents = {p.parent for p in self.dirs.values()}
+        parents.add(self.root)
+        for parent in parents:
+            try:
+                with os.scandir(parent) as entries:      # one listing per container; DirEntry uses the cached type
+                    for e in entries:
+                        if e.is_dir() and e.name.casefold() == key:
+                            path = Path(e.path)
+                            self.dirs[key] = path
+                            parsed = split_id_suffix(e.name)
+                            if parsed:
+                                self.by_id.setdefault((parsed[0], parsed[1].casefold()), e.name)
+                            return path
+            except OSError:
+                continue
+        return None
 
     def note_written(self, folder_name: str, target: Path) -> None:
         """Keep the cached index current after a file was written – no re-scan of the whole assets folder."""

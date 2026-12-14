@@ -10,8 +10,10 @@ from pathlib import Path, PurePosixPath
 
 from PIL import Image, ImageOps
 
-from . import config, kometa, trash
+from . import config, kometa, logs, trash
 from .i18n import tr
+
+log = logs.get("assets")
 
 MAX_ZIP_ENTRIES = 5000
 MAX_ZIP_BYTES = 2 * 1024**3
@@ -65,7 +67,9 @@ def write_assets(item: dict, slots: list[str], data: bytes, undo: dict | None = 
         raise ValueError(tr("Für diesen Titel ist kein Ordnername bekannt"))
     if not root.is_dir():
         raise ValueError(tr("Assets-Ordner {0} existiert nicht (im Container gemountet?)", root))
+    t0 = time.perf_counter()
     body, ext = normalize_image(data, acfg["convert_to_jpg"])
+    t_convert = time.perf_counter()
     depth = item.get("search_depth", 3)
     index = kometa.get_index(root, acfg["asset_folders"], depth)
     from . import (
@@ -74,14 +78,20 @@ def write_assets(item: dict, slots: list[str], data: bytes, undo: dict | None = 
     ids = item.get("ids") or {}
     folder = index.resolve(item["folder"], ids) or item.get("asset_folder") or item["folder"]
     if not index.knows(folder):
-        # new title (or a folder created outside p5assets since the last scan): look again once before creating one
-        index = kometa.get_index(root, acfg["asset_folders"], depth, fresh=True)
-        folder = index.resolve(item["folder"], ids) or folder
+        # a folder created outside p5assets since the last scan: check the folders the index already knows,
+        # not the whole assets tree (a full walk is what made the first save for a new title slow)
+        hit = index.find_dir(folder)
+        if hit:
+            folder = hit.name
     if not index.knows(folder):
         # only when the setting is on: a new folder carries the provider ID, so an ID match finds it after a media rename
-        folder = kometa.folder_with_id(folder, ids, item.get("type", ""), bool(acfg.get("provider_ids")))
+        wanted = kometa.folder_with_id(folder, ids, item.get("type", ""), bool(acfg.get("provider_ids")))
+        if wanted != folder:
+            hit = index.find_dir(wanted)
+            folder = hit.name if hit else wanted
     # the "where do new folders go" heuristic walks all titles – only needed for a title without a folder
     base = index.base_dir(folder, root) if index.knows(folder) else (scanner.preferred_base(item) or root)
+    t_index = time.perf_counter()
 
     # everything this call replaces is kept in the trash for 30 days: one group = one undoable operation
     # (a caller that writes several images for one set passes its gid, so one undo restores the whole set)
@@ -89,6 +99,8 @@ def write_assets(item: dict, slots: list[str], data: bytes, undo: dict | None = 
         gid = trash.begin("replace", item_id=item.get("id"), world=item.get("world"), title=item.get("title"), slot=", ".join(slots), type=item.get("type"))
     if undo is not None:
         undo["gid"] = gid
+
+    spent = {"trash": 0.0, "file": 0.0}
 
     def put(folder: str, folder_base: Path) -> list[Path]:
         existing = index.slots(folder)
@@ -98,13 +110,17 @@ def write_assets(item: dict, slots: list[str], data: bytes, undo: dict | None = 
             target = kometa.asset_target(folder_base, folder, season, acfg["asset_folders"], ext)
             target.parent.mkdir(parents=True, exist_ok=True)
             kept: set[Path] = set()
+            t = time.perf_counter()
             for cand in [existing.get(slot), *(target.with_suffix(e) for e in kometa.IMAGE_EXTS)]:
                 if cand and cand.is_file() and cand not in kept:
                     kept.add(cand); trash.stash(gid, cand, move=False, label=slot)
+            spent["trash"] += time.perf_counter() - t
             trash.note_created(gid, target)
             tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex[:6]}.tmp")
+            t = time.perf_counter()
             tmp.write_bytes(body)
             tmp.replace(target)
+            spent["file"] += time.perf_counter() - t
             # remove the previous file of this slot (other extension / spelling)
             old = existing.get(slot)
             if old and old != target and old.exists():
@@ -123,6 +139,12 @@ def write_assets(item: dict, slots: list[str], data: bytes, undo: dict | None = 
         if not index.knows(mfolder):
             mfolder = kometa.folder_with_id(mfolder, ids, item.get("type", ""), bool(acfg.get("provider_ids")))
         put(mfolder, index.base_dir(mfolder, base))  # next to the primary folder unless it already exists elsewhere
+    def ms(seconds: float) -> int:
+        return int(round(seconds * 1000))
+
+    log.info("Save timing %s / %s: convert %d ms, index %d ms, trash %d ms, file %d ms, total %d ms",
+             item.get("title") or item["folder"], ", ".join(slots), ms(t_convert - t0), ms(t_index - t_convert),
+             ms(spent["trash"]), ms(spent["file"]), ms(time.perf_counter() - t0))
     return written
 
 

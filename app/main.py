@@ -247,15 +247,41 @@ def _slot_check(it: dict, slot: str) -> int | None:
     return season
 
 
+_BG_TASKS: set[asyncio.Task] = set()
+
+
+def _in_background(coro) -> None:
+    """Run work that the save response does not need to wait for (thumbnail, history)."""
+    task = asyncio.create_task(coro)
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
+
+
+async def _finish_save(it: dict, slot: str, path: Path, gid: str | None, source: str, provider: str | None) -> None:
+    """Preview thumbnail and history entry, after the file is already written and the response is on its way."""
+    t0 = time.perf_counter()
+    try:
+        await asyncio.to_thread(thumbs.get, path)
+        t_thumb = time.perf_counter()
+        await asyncio.to_thread(changes.record, source=source, world=it["world"], item_id=it["id"], title=it["title"], slot=slot, type_=it["type"], gid=gid, path=path, provider=provider)
+        log.info("Save finish %s / %s: thumb %d ms, history %d ms", it["title"], slot,
+                 int((t_thumb - t0) * 1000), int((time.perf_counter() - t_thumb) * 1000))
+    except Exception as e:  # noqa: BLE001 - a missing thumbnail or history line must not affect the saved poster
+        log.warning("Save finish failed for %s / %s: %s", it["title"], slot, short(e))
+
+
 async def _store(it: dict, slot: str, data: bytes, source: str = "upload", provider: str | None = None) -> dict:
     undo: dict = {}
+    t0 = time.perf_counter()
     path = (await asyncio.to_thread(uploads.write_assets, it, [slot], data, undo))[0]
+    t_write = time.perf_counter()
     await asyncio.to_thread(scanner.refresh_item, it["id"])
-    await asyncio.to_thread(thumbs.get, Path(path))                 # the preview image is ready when the browser asks for it
-    await asyncio.to_thread(watch.unmark, it["id"], slot)           # a poster was chosen: "Später suchen" is done for this tile
-    await asyncio.to_thread(changes.record, source=source, world=it["world"], item_id=it["id"], title=it["title"], slot=slot, type_=it["type"], gid=undo.get("gid"), path=path, provider=provider)
-    log.info("Saved: %s / %s → %s%s", it["title"], slot, path,
-             f" (+ mirror: {', '.join(it['mirror_folders'])})" if it.get("mirror_folders") else "")
+    await asyncio.to_thread(watch.unmark, it["id"], slot)           # the tile's "Später suchen" mark is part of the response
+    t_refresh = time.perf_counter()
+    _in_background(_finish_save(it, slot, Path(path), undo.get("gid"), source, provider))
+    log.info("Saved: %s / %s → %s%s (%d ms write, %d ms refresh)", it["title"], slot, path,
+             f" (+ mirror: {', '.join(it['mirror_folders'])})" if it.get("mirror_folders") else "",
+             int((t_write - t0) * 1000), int((t_refresh - t_write) * 1000))
     return {"ok": True, "path": str(path), "trash": undo.get("gid"), "item": _public_item(_item(it["id"]), True)}
 
 
@@ -599,7 +625,7 @@ def _overview_cached(wid: str, q: str = "") -> list[dict]:
     key = (wid, id(all_items), len(all_items), scanner.STATE.get("rev", 0), tuple(sorted(_hidden_collections())))
     hit = _OVERVIEW_CACHE.get(key)
     if not hit or time.monotonic() - hit[0] >= 3:
-        groups = collection_overview([i for i in all_items if i["world"] == wid and i["type"] == "movie"], "", _hidden_collections())
+        groups = collection_overview([i for i in all_items if i["world"] == wid and i["type"] in ("movie", "show")], "", _hidden_collections())
         if len(_OVERVIEW_CACHE) > 12:
             _OVERVIEW_CACHE.clear()
         hit = _OVERVIEW_CACHE[key] = (time.monotonic(), groups)
@@ -644,7 +670,7 @@ def _scope_stats(items: list[dict], weak_w: int = 0, weak_r: bool = False) -> di
     return {"items": c["items"], "slots": c["slots"], "missing": c["missing_slots"], "complete_items": c["complete"],
             "counts": {"all": c["items"], "missing": c["missing"], "unreleased_missing": c["unreleased_missing"],
                        "comingsoon": c["comingsoon"], "plexmissing": c["plexmissing"], "weak": c["weak"], "watch": sum(1 for i in items if i["id"] in marked),
-                       "collections": sum(1 for g in collection_overview([i for i in items if i["type"] == "movie"], "", _hidden_collections()) if not g["hidden"])},
+                       "collections": sum(1 for g in collection_overview([i for i in items if i["type"] in ("movie", "show")], "", _hidden_collections()) if not g["hidden"])},
             "dims": {"known": c["dims_known"], "total": c["dims_total"]}}
 
 
@@ -698,20 +724,27 @@ def _hidden_collections() -> frozenset:
     return frozenset(c["id"] for c in _hidden_list())
 
 
+def _collection_kind(items: list[dict]) -> str:
+    """What a Plex collection holds: "movie", "show", or "mixed" (a Plex collection can list both)."""
+    types = {i["type"] for i in items}
+    return types.pop() if len(types) == 1 else "mixed"
+
+
 def collection_overview(items: list[dict], q: str = "", hidden: set | frozenset = frozenset()) -> list[dict]:
-    """Plex collections of one world with the state of their members' posters (only collections with at least two films)."""
+    """Plex collections of one world with the state of their titles' posters (only collections with at least two titles)."""
     groups: dict[str, dict] = {}
     for it in items:
         for c in it.get("collections") or []:
             g = groups.setdefault(c["id"], {"id": c["id"], "title": c["title"], "members": []})
             sl = it["slots"].get("poster", {})
-            g["members"].append({"id": it["id"], "title": it["title"], "year": it["year"], "has_poster": bool(sl.get("exists")), "v": sl.get("ver") or sl.get("mtime") or 0})
+            g["members"].append({"id": it["id"], "title": it["title"], "year": it["year"], "type": it["type"], "has_poster": bool(sl.get("exists")), "v": sl.get("ver") or sl.get("mtime") or 0})
     nq = kometa.normalize(q) if q else ""
     out = []
     for g in groups.values():
         if len(g["members"]) < 2 or (nq and nq not in kometa.normalize(g["title"])):
             continue
         g["members"].sort(key=lambda m: (m["year"] or 0, m["title"].casefold()))
+        g["kind"] = _collection_kind(g["members"])
         g["hidden"] = g["id"] in hidden
         g["total"] = len(g["members"])
         g["with_poster"] = sum(1 for m in g["members"] if m["has_poster"])
@@ -722,16 +755,16 @@ def collection_overview(items: list[dict], q: str = "", hidden: set | frozenset 
 
 @app.get("/api/collection")
 async def collection_detail(id: str):
-    """One Plex collection with its films (public items) for the detail view."""
-    films = [i for i in scanner.STATE["items"] if any(c["id"] == id for c in i.get("collections") or [])]
-    if not films:
+    """One Plex collection with its titles (public items) for the detail view."""
+    members = [i for i in scanner.STATE["items"] if any(c["id"] == id for c in i.get("collections") or [])]
+    if not members:
         raise HTTPException(404, tr("Collection nicht gefunden – bitte neu scannen"))
-    title = next(c["title"] for c in films[0]["collections"] if c["id"] == id)
-    films.sort(key=lambda i: (i["year"] or 0, i["title"].casefold()))
-    world = next((w for w in config.get()["worlds"] if w["id"] == films[0]["world"]), None)
+    title = next(c["title"] for c in members[0]["collections"] if c["id"] == id)
+    members.sort(key=lambda i: (i["year"] or 0, i["title"].casefold()))
+    world = next((w for w in config.get()["worlds"] if w["id"] == members[0]["world"]), None)
     return {"id": id, "title": title, "hidden": id in _hidden_collections(), "builder_key": builder_store.collection_key(id),
-            "poster": collection_assets.state(world, title) if world else None, "world": films[0]["world"],
-            "members": [_public_item(i, True) for i in films]}
+            "kind": _collection_kind(members), "poster": collection_assets.state(world, title) if world else None, "world": members[0]["world"],
+            "members": [_public_item(i, True) for i in members]}
 
 
 @app.get("/api/collections")
@@ -745,14 +778,14 @@ async def collections(world: str = "", q: str = ""):
     return {"collections": groups}
 
 
-def _collection_films(cid: str) -> tuple[list[dict], dict, str]:
-    films = [i for i in scanner.STATE["items"] if any(c["id"] == cid for c in i.get("collections") or [])]
-    if not films:
+def _collection_members(cid: str) -> tuple[list[dict], dict, str]:
+    members = [i for i in scanner.STATE["items"] if any(c["id"] == cid for c in i.get("collections") or [])]
+    if not members:
         raise HTTPException(404, tr("Collection nicht gefunden – bitte neu scannen"))
-    world = next((w for w in config.get()["worlds"] if w["id"] == films[0]["world"]), None)
+    world = next((w for w in config.get()["worlds"] if w["id"] == members[0]["world"]), None)
     if not world:
         raise HTTPException(404, tr("Welt nicht gefunden"))
-    return films, world, next(c["title"] for c in films[0]["collections"] if c["id"] == cid)
+    return members, world, next(c["title"] for c in members[0]["collections"] if c["id"] == cid)
 
 
 @app.get("/api/collections-dir")
@@ -765,7 +798,7 @@ async def collections_dir(world: str = ""):
 
 @app.get("/api/collection-poster")
 async def collection_poster(id: str, download: bool = False, thumb: bool = False, v: str = ""):
-    _, world, title = _collection_films(id)
+    _, world, title = _collection_members(id)
     root = collection_assets.root_for(world)
     folder = collection_assets.folder_of(root, title) if root else None
     poster = collection_assets.poster_of(folder) if folder else None
@@ -782,7 +815,7 @@ async def collection_poster(id: str, download: bool = False, thumb: bool = False
 @app.post("/api/collection-poster")
 async def collection_poster_upload(id: str, file: Annotated[UploadFile, File()], create: bool = False, source: str = "upload", origin: str = ""):
     """Save the poster of a collection (the finished poster of the poster builder). The folder must exist unless create is set."""
-    _, world, title = _collection_films(id)
+    _, world, title = _collection_members(id)
     data = await file.read()
     undo: dict = {}
     try:
@@ -798,7 +831,7 @@ async def collection_poster_upload(id: str, file: Annotated[UploadFile, File()],
 
 @app.delete("/api/collection-poster")
 async def collection_poster_delete(id: str):
-    _, world, title = _collection_films(id)
+    _, world, title = _collection_members(id)
     undo: dict = {}
     if not await asyncio.to_thread(collection_assets.delete_poster, world, title, undo):
         raise HTTPException(404, tr("Datei nicht gefunden"))
@@ -816,7 +849,7 @@ class CollectionUrlBody(BaseModel):
 @app.post("/api/collection-poster/url")
 async def collection_poster_from_url(body: CollectionUrlBody):
     """Take a picture from the online search (TMDb) as the poster of a collection."""
-    _, world, title = _collection_films(body.id)
+    _, world, title = _collection_members(body.id)
     data = await _download(body.url)
     undo: dict = {}
     try:
@@ -831,26 +864,28 @@ async def collection_poster_from_url(body: CollectionUrlBody):
 
 @app.get("/api/collection-search")
 async def collection_search(id: str):
-    """Posters of a collection from TMDb (through its films), for the collection poster in the builder."""
-    films, world, _ = _collection_films(id)
+    """Posters of a collection from TMDb (for movies through the collection of its films), for the collection poster in the builder."""
+    members, world, _ = _collection_members(id)
     apis = config.get()["apis"]
     if not apis["tmdb"]:
         raise HTTPException(400, tr("Keine API-Keys hinterlegt (Einstellungen → Quellen)"))
-    movies = [{"ids": f["ids"], "title": f["title"], "year": f["year"]} for f in films[:6]]
-    return await providers.search_collection(apis, movies, world.get("languages"))
+    titles = [{"ids": m["ids"], "title": m["title"], "year": m["year"]} for m in members[:6]]
+    return await providers.search_collection(apis, titles, world.get("languages"), _collection_kind(members))
 
 
 @app.get("/api/collection-tmdb-id")
 async def collection_tmdb_id(id: str):
-    """The TMDb number of a collection and of its first film (for links to MediUX); null when TMDb does not know it."""
-    films, _, _ = _collection_films(id)
-    movies = [{"ids": f["ids"], "title": f["title"], "year": f["year"]} for f in films[:6]]
-    out = {"id": None, "film": None}
+    """The TMDb number of a collection and of its first title (for links to MediUX); null when TMDb does not know it."""
+    members, _, _ = _collection_members(id)
+    kind = _collection_kind(members)
+    titles = [{"ids": m["ids"], "title": m["title"], "year": m["year"]} for m in members[:6]]
+    out = {"id": None, "film": None, "kind": kind}
     try:
-        out["id"] = await providers.tmdb_collection_id(config.get()["apis"], movies)
         key = config.get()["apis"]["tmdb"]
-        if key and movies:
-            tid = (films[0].get("ids") or {}).get("tmdb") or await providers.tmdb_find_id(key, movies[0]["ids"], "movie", movies[0]["title"], movies[0]["year"])
+        if key and kind == "movie":
+            out["id"] = await providers.tmdb_collection_id(config.get()["apis"], titles)
+        if key and titles:
+            tid = (members[0].get("ids") or {}).get("tmdb") or await providers.tmdb_find_id(key, titles[0]["ids"], kind if kind == "show" else "movie", titles[0]["title"], titles[0]["year"])
             out["film"] = str(tid) if tid else None
     except Exception as e:  # noqa: BLE001
         log.warning("TMDb number of a collection: %s", short(e))
@@ -859,7 +894,7 @@ async def collection_tmdb_id(id: str):
 
 @app.get("/api/collections/hidden")
 async def collections_hidden():
-    """The hidden collections with names and film counts; IDs saved by older versions get their name from the last scan (and keep it)."""
+    """The hidden collections with names and title counts; IDs saved by older versions get their name from the last scan (and keep it)."""
     names: dict[str, str] = {}
     counts: Counter = Counter()
     for i in scanner.STATE["items"]:
@@ -1166,13 +1201,13 @@ async def plex_import(item_id: str, slot: str, body: PlexImport):
 
 @app.get("/api/collection-plex-posters")
 async def collection_plex_posters(id: str):
-    _, _, title = _collection_films(id)
+    _, _, title = _collection_members(id)
     return await _plex_list(id.split(":", 1)[-1], f"collection {title}")
 
 
 @app.get("/api/collection-plex-photo")
 async def collection_plex_photo(id: str, i: int, preview: bool = False):
-    _collection_films(id)
+    _collection_members(id)
     return Response(await _plex_bytes(id.split(":", 1)[-1], i, preview), media_type="image/jpeg", headers={"Cache-Control": "private, max-age=600"})
 
 
@@ -1184,7 +1219,7 @@ class CollectionPlexImport(BaseModel):
 
 @app.post("/api/collection-poster/plex")
 async def collection_poster_from_plex(body: CollectionPlexImport):
-    _, world, title = _collection_films(body.id)
+    _, world, title = _collection_members(body.id)
     data = await _plex_bytes(body.id.split(":", 1)[-1], body.i, False)
     undo: dict = {}
     try:
@@ -1197,16 +1232,20 @@ async def collection_poster_from_plex(body: CollectionPlexImport):
     return {"ok": True, "path": str(path), "trash": undo.get("gid"), "poster": collection_assets.state(world, title)}
 
 
-async def _download(url: str) -> bytes:
+async def _download_with(client: httpx.AsyncClient, url: str) -> bytes:
     u = httpx.URL(url)
     if u.scheme != "https" or u.host not in providers.ALLOWED_HOSTS:
         raise HTTPException(400, tr("Download nur von TMDb, TVDB, fanart.tv und Mediux erlaubt"))
+    r = await client.get(url)
+    r.raise_for_status()
+    if len(r.content) > 40 * 1024 * 1024:
+        raise HTTPException(400, tr("Bild zu groß"))
+    return r.content
+
+
+async def _download(url: str) -> bytes:
     async with httpx.AsyncClient(timeout=60, follow_redirects=False) as c:
-        r = await c.get(url)
-        r.raise_for_status()
-        if len(r.content) > 40 * 1024 * 1024:
-            raise HTTPException(400, tr("Bild zu groß"))
-        return r.content
+        return await _download_with(c, url)
 
 
 @app.post("/api/items/{item_id}/{slot}/url")
@@ -1265,38 +1304,93 @@ async def mediux_set_preview(item_id: str, url: str = ""):
             "same_title": same, "slots": slots}
 
 
+_MEDIUX_JOBS: dict[str, dict] = {}      # item id -> the one running or last import of that title
+MEDIUX_FETCHES = 4                     # posters fetched in parallel; writes stay one at a time
+
+
+async def _mediux_run(it: dict, slots: list[dict], found: dict, job: dict) -> None:
+    """Fetch the posters a few at a time, write them one by one, and keep the job counters current for the UI."""
+    t0 = time.perf_counter()
+    gid = None
+    write_lock = asyncio.Lock()
+    timing = {"net": 0.0, "write": 0.0}
+    try:
+        gid = trash.begin("replace", item_id=it["id"], world=it["world"], title=it["title"],
+                          slot=", ".join(x["slot"] for x in slots), type=it["type"])
+        async with httpx.AsyncClient(timeout=60, follow_redirects=False) as client:
+            sem = asyncio.Semaphore(MEDIUX_FETCHES)
+
+            async def one(x: dict) -> None:
+                try:
+                    async with sem:
+                        t = time.perf_counter()
+                        data = await _download_with(client, x["image"]["url"])
+                    timing["net"] += time.perf_counter() - t
+                    async with write_lock:
+                        t = time.perf_counter()
+                        paths = await asyncio.to_thread(uploads.write_assets, it, [x["slot"]], data, None, gid)
+                        job["written"].append(x["slot"])
+                        timing["write"] += time.perf_counter() - t
+                        await asyncio.to_thread(changes.record, source="online", world=it["world"], item_id=it["id"],
+                                                title=it["title"], slot=x["slot"], type_=it["type"], gid=gid, path=paths[0], provider="MediUX")
+                except (HTTPException, httpx.HTTPError, ValueError, OSError) as e:
+                    job["failed"].append({"slot": x["slot"], "error": getattr(e, "detail", None) or short(e)})
+                    log.warning("Mediux set: %s / %s failed: %s", it["title"], x["slot"], short(e))
+                finally:
+                    job["done"] += 1
+
+            await asyncio.gather(*(one(x) for x in slots))
+        if job["written"]:
+            try:  # the source chip of the title links back to the set
+                await asyncio.to_thread(links.add, it["id"], "MediUX", f"https://mediux.io/sets/{found['id']}", found.get("set_title") or "")
+            except ValueError:
+                pass
+            await asyncio.to_thread(scanner.refresh_item, it["id"])
+            job["item"] = _public_item(_item(it["id"]), True)
+            job["trash"] = gid
+        else:
+            await asyncio.to_thread(trash.discard_if_empty, gid)
+        job["state"] = "done"
+        log.info("Mediux set applied: %s → %d/%d poster(s), download %d ms, write %d ms, total %d ms",
+                 it["title"], len(job["written"]), job["total"], int(timing["net"] * 1000),
+                 int(timing["write"] * 1000), int((time.perf_counter() - t0) * 1000))
+    except Exception as e:  # noqa: BLE001 - the job reports the failure to the window
+        job["state"] = "error"
+        job["error"] = short(e)
+        log.warning("Mediux set failed: %s: %s", it["title"], short(e))
+        if gid:
+            await asyncio.to_thread(trash.discard_if_empty, gid)
+
+
 @app.post("/api/items/{item_id}/mediux-set")
 async def mediux_set_apply(item_id: str, body: MediuxSetBody):
     it = _item(item_id)
     if it["type"] == "collection":
         raise HTTPException(400, tr("Set-Links gelten für Filme und Serien; ein Collection-Set wirkt auf seine Filme."))
+    running = _MEDIUX_JOBS.get(it["id"])
+    if running and running.get("state") == "running":
+        raise HTTPException(409, tr("Für diesen Titel läuft der Import des Sets bereits."))
     found = await _mediux_fetch(body.url)
     slots = _mediux_slots(it, found)
     if not slots:
         raise HTTPException(404, tr("Dieses Set enthält keine Poster für diesen Titel."))
-    gid = trash.begin("replace", item_id=it["id"], world=it["world"], title=it["title"],
-                      slot=", ".join(x["slot"] for x in slots), type=it["type"])
-    written, failed = [], []
-    for x in slots:
-        try:
-            data = await _download(x["image"]["url"])
-            paths = await asyncio.to_thread(uploads.write_assets, it, [x["slot"]], data, None, gid)
-            await asyncio.to_thread(changes.record, source="online", world=it["world"], item_id=it["id"],
-                                    title=it["title"], slot=x["slot"], type_=it["type"], gid=gid, path=paths[0], provider="MediUX")
-            written.append(x["slot"])
-        except (HTTPException, httpx.HTTPError, ValueError) as e:
-            failed.append({"slot": x["slot"], "error": getattr(e, "detail", None) or short(e)})
-            log.warning("Mediux set: %s / %s failed: %s", it["title"], x["slot"], short(e))
-    if written:
-        try:  # the source chip of the title links back to the set
-            await asyncio.to_thread(links.add, it["id"], "MediUX", f"https://mediux.io/sets/{found['id']}", found.get("set_title") or "")
-        except ValueError:
-            pass
-        await asyncio.to_thread(scanner.refresh_item, it["id"])
-        log.info("Mediux set applied: %s → %d poster(s) (%s)", it["title"], len(written), ", ".join(written))
-    else:
-        await asyncio.to_thread(trash.discard_if_empty, gid)
-    return {"written": written, "failed": failed, "trash": gid if written else None, "item": _public_item(_item(item_id), True)}
+    now = time.time()
+    for key in [k for k, j in _MEDIUX_JOBS.items() if j.get("state") != "running" and now - j.get("started", now) > 3600]:
+        _MEDIUX_JOBS.pop(key, None)
+    job = {"state": "running", "total": len(slots), "done": 0, "written": [], "failed": [], "error": None,
+           "item": None, "trash": None, "started": now}
+    _MEDIUX_JOBS[it["id"]] = job
+    _in_background(_mediux_run(it, slots, found, job))
+    log.info("Mediux set import started: %s, %d poster(s)", it["title"], len(slots))
+    return {"ok": True, "started": True, "total": len(slots)}
+
+
+@app.get("/api/items/{item_id}/mediux-set/progress")
+async def mediux_set_progress(item_id: str):
+    job = _MEDIUX_JOBS.get(item_id)
+    if not job:
+        return {"state": "none"}
+    return {k: job.get(k) for k in ("state", "total", "done", "written", "failed", "error", "item", "trash")}
 
 
 # ------------------------------------------------------- set links (manual) ---
@@ -1737,11 +1831,11 @@ async def import_files(request: Request):
     form = await request.form(max_files=5000, max_fields=5000)
     fixed_id = form.get("item_id")
     fixed = _item(str(fixed_id)) if fixed_id else None
-    drop_col = str(form.get("collection_id") or "")      # files dropped on a collection tile: its films are the titles to match
-    col_films = _collection_films(drop_col)[0] if drop_col else None
-    world = fixed["world"] if fixed else col_films[0]["world"] if col_films else _world(form.get("world") or None)["id"]
-    pool = col_films if col_films else [i for i in scanner.STATE["items"] if i["world"] == world]
-    cols = [g for g in collection_overview([i for i in scanner.STATE["items"] if i["world"] == world and i["type"] == "movie"], "", _hidden_collections()) if not g["hidden"]]
+    drop_col = str(form.get("collection_id") or "")      # files dropped on a collection tile: its titles are the titles to match
+    col_members = _collection_members(drop_col)[0] if drop_col else None
+    world = fixed["world"] if fixed else col_members[0]["world"] if col_members else _world(form.get("world") or None)["id"]
+    pool = col_members if col_members else [i for i in scanner.STATE["items"] if i["world"] == world]
+    cols = [g for g in collection_overview([i for i in scanner.STATE["items"] if i["world"] == world and i["type"] in ("movie", "show")], "", _hidden_collections()) if not g["hidden"]]
     if drop_col:
         cols = [g for g in cols if g["id"] == drop_col]
     wcfg = next((w for w in config.get()["worlds"] if w["id"] == world), None)
@@ -1800,8 +1894,8 @@ async def slot_options(world: str = "", q: str = "", limit: int = 30):
                 break
     if nq:                                              # the collections of the world: a poster can be the poster of a collection
         world = _world(world)
-        movies = [i for i in scanner.STATE["items"] if i["world"] == wid and i["type"] == "movie"]
-        for g in collection_overview(movies, "", _hidden_collections()):
+        titles = [i for i in scanner.STATE["items"] if i["world"] == wid and i["type"] in ("movie", "show")]
+        for g in collection_overview(titles, "", _hidden_collections()):
             if not g["hidden"] and nq in kometa.normalize(g["title"]):
                 out.append({"id": "col:" + g["id"], "collection": True, "collection_id": g["id"], "title": g["title"], "year": None, "type": "collection", "total": g["total"],
                             "poster": collection_assets.state(world, g["title"]), "slots": [{"slot": "collection", "label": tr("Collection-Poster")}]})
@@ -1826,7 +1920,7 @@ async def import_apply(sid: str, body: ApplyBody):
     for a in body.assignments:
         try:
             if a.collection_id:
-                _, world, title = _collection_films(a.collection_id)
+                _, world, title = _collection_members(a.collection_id)
                 undo_c: dict = {}
                 path, _reason = await asyncio.to_thread(collection_assets.write_poster, world, title, uploads.staged_bytes(sid, a.file), a.create_folder, undo_c)
                 if path is None:

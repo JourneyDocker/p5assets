@@ -77,9 +77,10 @@ class Plex:
         mc = await self._get(f"/library/sections/{section}/collections")
         return mc.get("Metadata", [])
 
-    async def collection_members(self, rating_key: str) -> list[str]:
+    async def collection_members(self, rating_key: str) -> list[dict]:
+        """What Plex lists in a collection: movies or shows, but in a show library also seasons and episodes."""
         mc = await self._get(f"/library/collections/{rating_key}/children")
-        return [str(m["ratingKey"]) for m in mc.get("Metadata", []) if m.get("ratingKey")]
+        return mc.get("Metadata", []) or []
 
     async def seasons(self, section: str) -> list[dict]:
         mc = await self._get(f"/library/sections/{section}/all", type=3)
