@@ -2,17 +2,19 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 
 import httpx
 
 from . import languages as langs
+from . import version
 from .errors import short
 from .i18n import tr
 
 TIMEOUT = httpx.Timeout(20.0, connect=8.0)
 TMDB_IMG = "https://image.tmdb.org/t/p/"
-ALLOWED_HOSTS = ("image.tmdb.org", "artworks.thetvdb.com", "assets.fanart.tv", "thetvdb.com", "www.thetvdb.com")
+ALLOWED_HOSTS = ("image.tmdb.org", "artworks.thetvdb.com", "assets.fanart.tv", "thetvdb.com", "www.thetvdb.com", "img.mediux.io")
 
 _tvdb_token: dict = {"key": None, "token": None, "ts": 0.0}
 
@@ -615,3 +617,116 @@ async def search(apis: dict, kind: str, ids: dict, title: str, year: int | None,
     return {"images": images, "providers": list(status.values()),
             "languages": [{**catalogue.get(c, {"code": c, "name": c, "native": ""}), "rank": i} for i, c in enumerate(order)],
             "errors": {n: s["error"] for n, s in status.items() if s["error"]}}
+
+
+# ----------------------------------------------------------------- Mediux ---
+# Public API, no account or key: https://docs.mediux.io. A link is accepted in the forms the site and the
+# API use (``/sets/123``, ``/show-set/123``, ``/movie-set/123``); everything else is built here, never taken
+# from the link, so only Mediux hosts are ever fetched.
+MEDIUX_API = "https://api.mediux.io"
+MEDIUX_IMG = "https://img.mediux.io/assets/original"
+_MEDIUX_HOSTS = {"mediux.io", "api.mediux.io"}
+_MEDIUX_IMAGE_EXT = {"jpg", "jpeg", "png", "webp", "avif", "gif"}
+_MEDIUX_SETS: dict[str, tuple[str | None, dict]] = {}     # API path -> (ETag, payload)
+_MEDIUX_CACHE_MAX = 32
+
+
+class MediuxBusy(Exception):
+    """Mediux is rate limiting or briefly unavailable: not the user's link, so the UI reports it as unreachable."""
+
+
+def _mediux_headers() -> dict:
+    return {"User-Agent": f"p5assets/{version.BASE_VERSION} (+{version.REPO})"}
+
+
+def parse_mediux_set(url: str) -> tuple[str | None, int] | None:
+    """(kind, id) from a Mediux set link; kind is None for a site link, which the API path then decides."""
+    try:
+        u = httpx.URL((url or "").strip())
+    except (httpx.InvalidURL, ValueError):
+        return None
+    if u.scheme not in ("http", "https") or (u.host or "").lower() not in _MEDIUX_HOSTS:
+        return None
+    parts = [p for p in u.path.split("/") if p]
+    kind = None
+    if parts and parts[0] in ("show-set", "movie-set"):
+        kind = "show" if parts[0] == "show-set" else "movie"
+        parts = parts[1:]
+    elif parts and parts[0] in ("sets", "set"):
+        parts = parts[1:]
+    else:
+        return None
+    if not parts or not parts[0].isdigit():
+        return None
+    return kind, int(parts[0])
+
+
+def _mediux_image(img) -> dict | None:
+    """An image object from the API as {id, ext, url, preview}; the URL is built here, not taken from the response."""
+    if not isinstance(img, dict):
+        return None
+    iid = str(img.get("id") or "")
+    ext = re.sub(r"[^a-z0-9]", "", str(img.get("extension") or "").lower())
+    if not re.fullmatch(r"[0-9a-fA-F-]{36}", iid) or ext not in _MEDIUX_IMAGE_EXT:
+        return None
+    return {"id": iid, "ext": ext, "url": f"{MEDIUX_IMG}/{iid}.{ext}",
+            "preview": f"https://img.mediux.io/assets/w300/{iid}.avif"}
+
+
+async def _mediux_get(path: str) -> dict:
+    """GET a public Set, revalidating with its ETag (a 304 reuses the copy we already normalized)."""
+    cached = _MEDIUX_SETS.get(path)
+    headers = _mediux_headers()
+    if cached and cached[0]:
+        headers["If-None-Match"] = cached[0]
+    async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=False) as c:
+        r = await c.get(f"{MEDIUX_API}{path}", headers=headers)
+    if r.status_code == 304 and cached:
+        return cached[1]
+    if r.status_code in (429, 503):
+        raise MediuxBusy(tr("Mediux begrenzt gerade Anfragen – bitte in ein paar Minuten erneut versuchen."))
+    r.raise_for_status()
+    found = _mediux_normalize((r.json() or {}).get("data") or {})
+    if len(_MEDIUX_SETS) >= _MEDIUX_CACHE_MAX:
+        _MEDIUX_SETS.pop(next(iter(_MEDIUX_SETS)))
+    _MEDIUX_SETS[path] = (r.headers.get("etag"), found)
+    return found
+
+
+def _mediux_normalize(data: dict) -> dict:
+    kind = "movie" if str(data.get("kind") or "").casefold() == "movieset" else "show"
+    media = data.get("movie") if kind == "movie" else data.get("show")
+    if not isinstance(media, dict):
+        media = data.get("show") or data.get("movie") or {}
+    seasons = []
+    for s in media.get("seasons") or []:
+        number = s.get("seasonNumber")
+        image = _mediux_image(s.get("poster"))
+        if isinstance(number, int) and image:
+            seasons.append({"number": number, "image": image})
+    seasons.sort(key=lambda s: s["number"])
+    return {"kind": kind, "id": data.get("id"), "title_id": media.get("id"), "set_title": data.get("title") or "",
+            "creator": (data.get("creator") or {}).get("username") or "", "language": data.get("language") or "",
+            "updated": data.get("updatedAt") or "", "title": media.get("title") or "", "year": media.get("year"),
+            "poster": _mediux_image(media.get("poster")), "seasons": seasons}
+
+
+async def mediux_set(url: str) -> dict:
+    """Read a Show or Movie Set by link. Raises ValueError for a bad link or a missing set."""
+    parsed = parse_mediux_set(url)
+    if not parsed:
+        raise ValueError(tr("Das ist kein Mediux-Set-Link. Beispiel: https://mediux.io/sets/12345"))
+    kind, set_id = parsed
+    paths = [f"/{kind}-set/{set_id}"] if kind else [f"/show-set/{set_id}", f"/movie-set/{set_id}"]
+    data = None
+    for path in paths:
+        try:
+            data = await _mediux_get(path)
+            break
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 404 and not kind:
+                continue
+            raise
+    if not data:
+        raise ValueError(tr("Mediux-Set {0} nicht gefunden.", set_id))
+    return data

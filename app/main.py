@@ -42,6 +42,7 @@ from . import (
     hooks,
     i18n,
     kometa,
+    links,
     logs,
     notify,
     providers,
@@ -199,6 +200,7 @@ def _public_item(it: dict, full: bool = False) -> dict:
     out = {k: it[k] for k in ("id", "world", "type", "title", "year", "folder", "library_title", "missing",
                               "updated", "in_plex", "sources", "dupes")}
     out["mirror_folders"] = it.get("mirror_folders") or []
+    out["links"] = links.get(it["id"])
     out["watch"] = {m["slot"]: len(m["new"]) for m in _marks_for(it["id"])}      # tiles marked "Später suchen": slot -> how many new textless pictures
     out["collections"] = it.get("collections") or []
     out["coming_soon"] = bool(it.get("coming_soon"))
@@ -1036,7 +1038,7 @@ class CopyAllBody(BaseModel):
 
 @app.post("/api/items/{item_id}/copy-all")
 async def copy_all(item_id: str, body: CopyAllBody):
-    """Use one existing asset of this title for many slots at once (e.g. poster.jpg -> Season00 … Season50)."""
+    """Use one existing asset of this title for many slots at once (e.g. poster.jpg -> Season00 … Season63)."""
     it = _item(item_id)
     src = it["slots"].get(body.source, {}).get("path")
     if not src or not Path(src).is_file():
@@ -1198,7 +1200,7 @@ async def collection_poster_from_plex(body: CollectionPlexImport):
 async def _download(url: str) -> bytes:
     u = httpx.URL(url)
     if u.scheme != "https" or u.host not in providers.ALLOWED_HOSTS:
-        raise HTTPException(400, tr("Download nur von TMDb, TVDB und fanart.tv erlaubt"))
+        raise HTTPException(400, tr("Download nur von TMDb, TVDB, fanart.tv und Mediux erlaubt"))
     async with httpx.AsyncClient(timeout=60, follow_redirects=False) as c:
         r = await c.get(url)
         r.raise_for_status()
@@ -1213,6 +1215,116 @@ async def upload_from_url(item_id: str, slot: str, body: UrlBody):
     _slot_check(it, slot)
     data = await _download(body.url)
     return await _store(it, slot, data, "online", changes.provider_of(body.url))
+
+
+# ------------------------------------------------------------ Mediux sets ---
+# A public Set can be applied by link: its poster and season posters are pulled from the Mediux API and
+# stored like any other asset. Only https://api.mediux.io and https://img.mediux.io are ever fetched; the
+# link itself only supplies the numeric set ID.
+
+def _mediux_slots(it: dict, found: dict) -> list[dict]:
+    known = set(it["slots"])
+    out = []
+    if found.get("poster"):
+        out.append({"slot": "poster", "image": found["poster"]})
+    for s in found.get("seasons") or []:
+        out.append({"slot": kometa.slot_key(s["number"]), "image": s["image"]})
+    return [x for x in out if kometa.slot_allowed(it["type"], known, x["slot"])]
+
+
+async def _mediux_fetch(url: str) -> dict:
+    if not (url or "").strip():
+        raise HTTPException(400, tr("Bitte einen Mediux-Set-Link einfügen"))
+    try:
+        return await providers.mediux_set(url)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    except providers.MediuxBusy as e:
+        raise HTTPException(502, str(e)) from e
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code in (404, 410):
+            raise HTTPException(404, tr("Mediux-Set nicht gefunden.")) from e
+        raise HTTPException(502, tr("Mediux antwortet nicht ({0})", short(e))) from e
+
+
+class MediuxSetBody(BaseModel):
+    url: str
+
+
+@app.get("/api/items/{item_id}/mediux-set")
+async def mediux_set_preview(item_id: str, url: str = ""):
+    it = _item(item_id)
+    if it["type"] == "collection":
+        raise HTTPException(400, tr("Set-Links gelten für Filme und Serien; ein Collection-Set wirkt auf seine Filme."))
+    found = await _mediux_fetch(url)
+    slots = _mediux_slots(it, found)
+    tmdb = str((it.get("ids") or {}).get("tmdb") or "")
+    same = (str(found.get("title_id")) == tmdb) if tmdb and found.get("title_id") else None
+    return {"kind": found["kind"], "title": found["title"], "year": found["year"], "set_title": found["set_title"],
+            "creator": found["creator"], "language": found["language"], "updated": found["updated"],
+            "same_title": same, "slots": slots}
+
+
+@app.post("/api/items/{item_id}/mediux-set")
+async def mediux_set_apply(item_id: str, body: MediuxSetBody):
+    it = _item(item_id)
+    if it["type"] == "collection":
+        raise HTTPException(400, tr("Set-Links gelten für Filme und Serien; ein Collection-Set wirkt auf seine Filme."))
+    found = await _mediux_fetch(body.url)
+    slots = _mediux_slots(it, found)
+    if not slots:
+        raise HTTPException(404, tr("Dieses Set enthält keine Poster für diesen Titel."))
+    gid = trash.begin("replace", item_id=it["id"], world=it["world"], title=it["title"],
+                      slot=", ".join(x["slot"] for x in slots), type=it["type"])
+    written, failed = [], []
+    for x in slots:
+        try:
+            data = await _download(x["image"]["url"])
+            paths = await asyncio.to_thread(uploads.write_assets, it, [x["slot"]], data, None, gid)
+            await asyncio.to_thread(changes.record, source="online", world=it["world"], item_id=it["id"],
+                                    title=it["title"], slot=x["slot"], type_=it["type"], gid=gid, path=paths[0], provider="MediUX")
+            written.append(x["slot"])
+        except (HTTPException, httpx.HTTPError, ValueError) as e:
+            failed.append({"slot": x["slot"], "error": getattr(e, "detail", None) or short(e)})
+            log.warning("Mediux set: %s / %s failed: %s", it["title"], x["slot"], short(e))
+    if written:
+        try:  # the source chip of the title links back to the set
+            await asyncio.to_thread(links.add, it["id"], "MediUX", f"https://mediux.io/sets/{found['id']}", found.get("set_title") or "")
+        except ValueError:
+            pass
+        await asyncio.to_thread(scanner.refresh_item, it["id"])
+        log.info("Mediux set applied: %s → %d poster(s) (%s)", it["title"], len(written), ", ".join(written))
+    else:
+        await asyncio.to_thread(trash.discard_if_empty, gid)
+    return {"written": written, "failed": failed, "trash": gid if written else None, "item": _public_item(_item(item_id), True)}
+
+
+# ------------------------------------------------------- set links (manual) ---
+# A set can also be linked without pulling anything: ThePosterDB has no API, so the user stores the set
+# address and the source chip of the title opens it. Mediux sets add their link automatically.
+
+class LinkBody(BaseModel):
+    provider: str = ""
+    url: str
+    label: str = ""
+
+
+@app.post("/api/items/{item_id}/links")
+async def save_item_link(item_id: str, body: LinkBody):
+    it = _item(item_id)
+    try:
+        rows = await asyncio.to_thread(links.add, it["id"], body.provider, body.url, body.label)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    log.info("Set link saved: %s → %s", it["title"], body.url)
+    return {"ok": True, "links": rows}
+
+
+@app.delete("/api/items/{item_id}/links")
+async def delete_item_link(item_id: str, url: str):
+    it = _item(item_id)
+    rows = await asyncio.to_thread(links.remove, it["id"], url)
+    return {"ok": True, "links": rows}
 
 
 @app.get("/api/items/{item_id}/{slot}/search")
@@ -1403,7 +1515,9 @@ async def language_catalogue():
 async def proxy_preview(url: str):
     """Preview thumbnails of whitelisted hosts (avoids mixed-content/CORS/hotlink issues)."""
     data = await _download(url)
-    kind = "image/png" if data.startswith(b"\x89PNG") else "image/webp" if data[8:12] == b"WEBP" else "image/gif" if data[:3] == b"GIF" else "image/jpeg"
+    kind = ("image/avif" if data[4:8] == b"ftyp" and data[8:12] in (b"avif", b"avis")
+            else "image/png" if data.startswith(b"\x89PNG") else "image/webp" if data[8:12] == b"WEBP"
+            else "image/gif" if data[:3] == b"GIF" else "image/jpeg")
     return Response(data, media_type=kind, headers={"Cache-Control": "public, max-age=86400"})
 
 

@@ -95,8 +95,9 @@ Kein passendes Poster? Dann baust du eins direkt in p5assets. Es wird wie jedes 
 
 ### Online-Suche
 Poster von TMDb, TVDB und fanart.tv, gruppiert nach deiner **Sprach-Priorität pro Welt** (z. B. Textless → Deutsch → Englisch),
-übernimmst du mit einem Klick. Für ThePosterDB öffnet ein Link die Suche mit dem passenden Namen, für MediUX die Seite des Titels; das Poster oder Set,
-das du dort herunterlädst, legst du einfach in p5assets ab (kein Login, kein Auslesen der Seite).
+übernimmst du mit einem Klick. Für ThePosterDB öffnet ein Link die Suche mit dem passenden Namen, für MediUX die Seite des Titels.
+Alternativ fügst du einen MediUX-Set-Link ein: p5assets lädt Poster und Staffelposter über die öffentliche Mediux-API (kein Login).
+Heruntergeladene Dateien lassen sich weiterhin einfach ablegen.
 
 <img src="docs/images/online-search.png" alt="Online-Suche" width="560">
 

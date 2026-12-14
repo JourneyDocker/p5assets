@@ -65,6 +65,15 @@ def test_index_reads_flat_id_stems(tmp_path):
     assert index.slots("Heat (1995) [tmdb-949]")["poster"].name == "Heat (1995) [tmdb-949].jpg"
 
 
+def test_seasons_are_not_capped(tmp_path):
+    assert kometa.slot_allowed("show", set(), "season-51")
+    assert kometa.slot_allowed("show", set(), "season-9999")
+    assert not kometa.slot_allowed("movie", set(), "season-1")
+    (tmp_path / "Show_Season51.jpg").write_bytes(b"x")
+    index = kometa.AssetIndex(tmp_path, False, 3)
+    assert index.slots("Show")["season-51"].name == "Show_Season51.jpg"
+
+
 def test_guess_slot():
     assert kometa.guess_slot("Show - Season 2.jpg") == ("season", 2)
     assert kometa.guess_slot("Season01.jpg") == ("season", 1)

@@ -25,7 +25,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from .i18n import tr
 
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
-MAX_SEASON = 50  # Staffel-Slots, die immer angeboten werden (auch ohne dass Plex sie kennt)
+MAX_SEASON = 50  # Obergrenze für den Poster-Builder und die Import-Auswahl; Staffeln selbst sind nicht begrenzt
 UPLOAD_EXTS = IMAGE_EXTS + (".gif", ".bmp", ".tif", ".tiff", ".avif")
 
 
@@ -45,14 +45,14 @@ def parse_slot_key(slot: str) -> int | None:
 
 
 def slot_allowed(item_type: str, known: set[str], slot: str) -> bool:
-    """A slot is valid if the item knows it, or if it is a show and the season is within 0..MAX_SEASON."""
+    """A slot is valid if the item knows it, or if it is a show and the season number fits (0..9999)."""
     if slot in known:
         return True
     try:
         season = parse_slot_key(slot)
     except ValueError:
         return False
-    return item_type == "show" and season is not None and season <= MAX_SEASON
+    return item_type == "show" and season is not None
 
 
 def slot_basename(season: int | None) -> str:
@@ -150,6 +150,7 @@ class AssetIndex:
         self.flat: dict[str, Path] = {}      # file stem (casefold) -> file
         self.dupes: dict[str, list[Path]] = {}  # same folder name found deeper
         self.by_id: dict[tuple[str, str], str] = {}  # (provider, id) -> folder name / file stem
+        self.flat_seasons: dict[str, dict[int, Path]] = {}  # flat mode: folder stem (casefold) -> season -> file
         self._build()
 
     def _build(self) -> None:
@@ -184,6 +185,9 @@ class AssetIndex:
                     parsed = split_id_suffix(e.stem)
                     if parsed:
                         self.by_id.setdefault((parsed[0], parsed[1].casefold()), e.stem)
+                    m = re.fullmatch(r"(.+)_season(\d{1,4})", e.stem, re.IGNORECASE)
+                    if m:
+                        self.flat_seasons.setdefault(m.group(1).casefold(), {}).setdefault(int(m.group(2)), e)
 
     def knows(self, folder_name: str) -> bool:
         """True if the title already has a folder (folder mode) / files (flat mode) in the index."""
@@ -244,11 +248,8 @@ class AssetIndex:
         base = folder_name.casefold()
         if base in self.flat:
             out["poster"] = self.flat[base]
-        for n in range(MAX_SEASON + 1):
-            for name in (f"season{n:02d}", f"season{n}"):
-                f = self.flat.get(f"{base}_{name}")
-                if f:
-                    out.setdefault(slot_key(n), f)
+        for n, f in sorted(self.flat_seasons.get(base, {}).items()):
+            out.setdefault(slot_key(n), f)
         return out
 
     def find(self, folder_name: str, season: int | None) -> Path | None:

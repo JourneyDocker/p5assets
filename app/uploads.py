@@ -54,7 +54,7 @@ def normalize_image(data: bytes, convert_to_jpg: bool) -> tuple[bytes, str]:
     return buf.getvalue(), ".jpg"
 
 
-def write_assets(item: dict, slots: list[str], data: bytes, undo: dict | None = None) -> list[Path]:
+def write_assets(item: dict, slots: list[str], data: bytes, undo: dict | None = None, gid: str | None = None) -> list[Path]:
     """Store one image for several slots of a title (poster, Season00 …) in the assets folder of the item's
     world. Every file is named Kometa-conform; previous files of the same slot are replaced. Coming-Soon
     placeholders ({edition-Coming Soon}) are mirrored into the real Radarr/Sonarr folder as well. Returns the primary files."""
@@ -84,7 +84,9 @@ def write_assets(item: dict, slots: list[str], data: bytes, undo: dict | None = 
     base = index.base_dir(folder, root) if index.knows(folder) else (scanner.preferred_base(item) or root)
 
     # everything this call replaces is kept in the trash for 30 days: one group = one undoable operation
-    gid = trash.begin("replace", item_id=item.get("id"), world=item.get("world"), title=item.get("title"), slot=", ".join(slots), type=item.get("type"))
+    # (a caller that writes several images for one set passes its gid, so one undo restores the whole set)
+    if gid is None:
+        gid = trash.begin("replace", item_id=item.get("id"), world=item.get("world"), title=item.get("title"), slot=", ".join(slots), type=item.get("type"))
     if undo is not None:
         undo["gid"] = gid
 
