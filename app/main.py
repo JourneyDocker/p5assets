@@ -764,7 +764,7 @@ async def collection_detail(id: str):
     world = next((w for w in config.get()["worlds"] if w["id"] == members[0]["world"]), None)
     return {"id": id, "title": title, "hidden": id in _hidden_collections(), "builder_key": builder_store.collection_key(id),
             "kind": _collection_kind(members), "poster": collection_assets.state(world, title) if world else None, "world": members[0]["world"],
-            "members": [_public_item(i, True) for i in members]}
+            "links": links.get("col:" + id), "members": [_public_item(i, True) for i in members]}
 
 
 @app.get("/api/collections")
@@ -1304,8 +1304,14 @@ async def mediux_set_preview(item_id: str, url: str = ""):
             "same_title": same, "slots": slots}
 
 
-_MEDIUX_JOBS: dict[str, dict] = {}      # item id -> the one running or last import of that title
+_MEDIUX_JOBS: dict[str, dict] = {}      # item id (or "col:<collection id>") -> the one running or last import
 MEDIUX_FETCHES = 4                     # posters fetched in parallel; writes stay one at a time
+
+
+def _prune_mediux_jobs() -> None:
+    now = time.time()
+    for key in [k for k, j in _MEDIUX_JOBS.items() if j.get("state") != "running" and now - j.get("started", now) > 3600]:
+        _MEDIUX_JOBS.pop(key, None)
 
 
 async def _mediux_run(it: dict, slots: list[dict], found: dict, job: dict) -> None:
@@ -1374,11 +1380,9 @@ async def mediux_set_apply(item_id: str, body: MediuxSetBody):
     slots = _mediux_slots(it, found)
     if not slots:
         raise HTTPException(404, tr("Dieses Set enthält keine Poster für diesen Titel."))
-    now = time.time()
-    for key in [k for k, j in _MEDIUX_JOBS.items() if j.get("state") != "running" and now - j.get("started", now) > 3600]:
-        _MEDIUX_JOBS.pop(key, None)
+    _prune_mediux_jobs()
     job = {"state": "running", "total": len(slots), "done": 0, "written": [], "failed": [], "error": None,
-           "item": None, "trash": None, "started": now}
+           "item": None, "trash": None, "started": time.time()}
     _MEDIUX_JOBS[it["id"]] = job
     _in_background(_mediux_run(it, slots, found, job))
     log.info("Mediux set import started: %s, %d poster(s)", it["title"], len(slots))
@@ -1391,6 +1395,142 @@ async def mediux_set_progress(item_id: str):
     if not job:
         return {"state": "none"}
     return {k: job.get(k) for k in ("state", "total", "done", "written", "failed", "error", "item", "trash")}
+
+
+# ------------------------------------------------- Mediux collection sets ---
+# A Collection Set carries a poster for the collection itself and one per movie. The Plex collection's
+# titles are matched by TMDb number; anything the set does not carry stays as it is.
+
+def _collection_mediux_entries(members: list[dict], found: dict) -> tuple[list[dict], list[dict]]:
+    by_tmdb = {}
+    for m in members:
+        tmdb = str((m.get("ids") or {}).get("tmdb") or "")
+        if tmdb:
+            by_tmdb.setdefault(tmdb, m)
+    entries, unmatched, used = [], [], set()
+    if found.get("poster"):
+        entries.append({"kind": "collection", "image": found["poster"]})
+    for mv in found.get("members") or []:
+        target = by_tmdb.get(str(mv.get("id")))
+        if not target or target["id"] in used:
+            unmatched.append({"title": mv.get("title") or "", "year": mv.get("year")})
+            continue
+        used.add(target["id"])
+        entries.append({"kind": "poster", "item": target, "image": mv["image"]})
+    return entries, unmatched
+
+
+@app.get("/api/collection-mediux-set")
+async def collection_mediux_preview(id: str, url: str = ""):
+    members, _world, title = _collection_members(id)
+    if _collection_kind(members) == "show":
+        raise HTTPException(400, tr("Mediux-Collection-Sets gibt es nur für Film-Collections. Für eine Serien-Sammlung die einzelne Serie öffnen."))
+    found = await _mediux_fetch(url)
+    if found.get("kind") != "collection":
+        raise HTTPException(400, tr("Das ist kein Mediux-Collection-Set."))
+    entries, unmatched = _collection_mediux_entries(members, found)
+    return {"kind": "collection", "title": title, "set_title": found["set_title"], "creator": found["creator"],
+            "language": found["language"], "updated": found["updated"],
+            "entries": [{"kind": e["kind"], "title": (e.get("item") or {}).get("title") or "",
+                         "year": (e.get("item") or {}).get("year"), "image": e["image"]} for e in entries],
+            "unmatched": unmatched}
+
+
+async def _collection_mediux_run(cid: str, world: dict, title: str, entries: list[dict], found: dict, job: dict) -> None:
+    t0 = time.perf_counter()
+    gid = None
+    write_lock = asyncio.Lock()
+    timing = {"net": 0.0, "write": 0.0}
+    touched: list[str] = []
+    try:
+        gid = trash.begin("replace", item_id="col:" + cid, world=world["id"], title=title,
+                          slot=", ".join(e["kind"] for e in entries), type="collection")
+        async with httpx.AsyncClient(timeout=60, follow_redirects=False) as client:
+            sem = asyncio.Semaphore(MEDIUX_FETCHES)
+
+            async def one(entry: dict) -> None:
+                try:
+                    async with sem:
+                        t = time.perf_counter()
+                        data = await _download_with(client, entry["image"]["url"])
+                    timing["net"] += time.perf_counter() - t
+                    async with write_lock:
+                        t = time.perf_counter()
+                        if entry["kind"] == "collection":
+                            undo: dict = {}
+                            path, _reason = await asyncio.to_thread(collection_assets.write_poster, world, title, data, True, undo, gid)
+                            if path is None:
+                                raise ValueError(tr("Der Collection-Ordner „{0}“ ist nicht verfügbar", title))
+                            await asyncio.to_thread(changes.record, source="online", world=world["id"], item_id=None,
+                                                    title=title, slot="collection", type_="collection", gid=gid, path=path, provider="MediUX")
+                            job["written"].append("collection")
+                        else:
+                            member = entry["item"]
+                            paths = await asyncio.to_thread(uploads.write_assets, member, ["poster"], data, None, gid)
+                            await asyncio.to_thread(changes.record, source="online", world=member["world"], item_id=member["id"],
+                                                    title=member["title"], slot="poster", type_=member["type"], gid=gid, path=paths[0], provider="MediUX")
+                            job["written"].append(member["id"])
+                            touched.append(member["id"])
+                        timing["write"] += time.perf_counter() - t
+                except (HTTPException, httpx.HTTPError, ValueError, OSError) as e:
+                    job["failed"].append({"slot": entry["kind"], "error": getattr(e, "detail", None) or short(e)})
+                    log.warning("Mediux collection: %s / %s failed: %s", title, entry["kind"], short(e))
+                finally:
+                    job["done"] += 1
+
+            await asyncio.gather(*(one(e) for e in entries))
+        if job["written"]:
+            try:  # the source chip of the collection links back to the set
+                await asyncio.to_thread(links.add, "col:" + cid, "MediUX", f"https://mediux.io/sets/{found['id']}", found.get("set_title") or "")
+            except ValueError:
+                pass
+            for mid in touched:
+                await asyncio.to_thread(scanner.refresh_item, mid)
+            job["trash"] = gid
+            job["poster"] = await asyncio.to_thread(collection_assets.state, world, title)
+        else:
+            await asyncio.to_thread(trash.discard_if_empty, gid)
+        job["state"] = "done"
+        log.info("Mediux collection applied: %s → %d/%d poster(s), download %d ms, write %d ms, total %d ms",
+                 title, len(job["written"]), job["total"], int(timing["net"] * 1000),
+                 int(timing["write"] * 1000), int((time.perf_counter() - t0) * 1000))
+    except Exception as e:  # noqa: BLE001 - the job reports the failure to the window
+        job["state"] = "error"
+        job["error"] = short(e)
+        log.warning("Mediux collection failed: %s: %s", title, short(e))
+        if gid:
+            await asyncio.to_thread(trash.discard_if_empty, gid)
+
+
+@app.post("/api/collection-mediux-set")
+async def collection_mediux_apply(id: str, body: MediuxSetBody):
+    members, world, title = _collection_members(id)
+    if _collection_kind(members) == "show":
+        raise HTTPException(400, tr("Mediux-Collection-Sets gibt es nur für Film-Collections. Für eine Serien-Sammlung die einzelne Serie öffnen."))
+    running = _MEDIUX_JOBS.get("col:" + id)
+    if running and running.get("state") == "running":
+        raise HTTPException(409, tr("Für diese Collection läuft der Import des Sets bereits."))
+    found = await _mediux_fetch(body.url)
+    if found.get("kind") != "collection":
+        raise HTTPException(400, tr("Das ist kein Mediux-Collection-Set."))
+    entries, _unmatched = _collection_mediux_entries(members, found)
+    if not entries:
+        raise HTTPException(404, tr("Dieses Set enthält keine Poster für diese Collection."))
+    _prune_mediux_jobs()
+    job = {"state": "running", "total": len(entries), "done": 0, "written": [], "failed": [], "error": None,
+           "item": None, "trash": None, "poster": None, "started": time.time()}
+    _MEDIUX_JOBS["col:" + id] = job
+    _in_background(_collection_mediux_run(id, world, title, entries, found, job))
+    log.info("Mediux collection import started: %s, %d poster(s)", title, len(entries))
+    return {"ok": True, "started": True, "total": len(entries)}
+
+
+@app.get("/api/collection-mediux-set/progress")
+async def collection_mediux_progress(id: str):
+    job = _MEDIUX_JOBS.get("col:" + id)
+    if not job:
+        return {"state": "none"}
+    return {k: job.get(k) for k in ("state", "total", "done", "written", "failed", "error", "trash", "poster")}
 
 
 # ------------------------------------------------------- set links (manual) ---
@@ -1418,6 +1558,24 @@ async def save_item_link(item_id: str, body: LinkBody):
 async def delete_item_link(item_id: str, url: str):
     it = _item(item_id)
     rows = await asyncio.to_thread(links.remove, it["id"], url)
+    return {"ok": True, "links": rows}
+
+
+@app.post("/api/collection-links")
+async def save_collection_link(id: str, body: LinkBody):
+    members, _world, title = _collection_members(id)
+    try:
+        rows = await asyncio.to_thread(links.add, "col:" + id, body.provider, body.url, body.label)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    log.info("Collection link saved: %s → %s", title, body.url)
+    return {"ok": True, "links": rows}
+
+
+@app.delete("/api/collection-links")
+async def delete_collection_link(id: str, url: str):
+    _collection_members(id)
+    rows = await asyncio.to_thread(links.remove, "col:" + id, url)
     return {"ok": True, "links": rows}
 
 

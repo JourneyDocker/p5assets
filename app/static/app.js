@@ -1224,28 +1224,35 @@ function statusTags(it) {
 }
 const itemWorld = it => cfg().worlds.find(w => w.id === it.world);
 
+/** The sources group: Plex / Sonarr / Radarr, the remembered set links and the "＋" to manage them. */
+function sourceGroup(it, onEditLinks) {
+  const linkTags = (it.links || []).map(l => h("a", { class: "tag", href: l.url, target: "_blank", rel: "noopener noreferrer",
+    title: l.label || l.url, style: "text-decoration:none" }, l.provider || T("Set")));
+  return h("div", { class: "mg" }, h("span", { class: "mgl" }, T("Quellen")),
+    h("div", { class: "mgt" }, [...(it.sources || []).map(s => h("span", { class: "tag" }, s)), ...linkTags,
+      onEditLinks ? h("button", { class: "tag", style: "cursor:pointer;background:transparent;font:inherit", title: T("Link zu einem Set hinterlegen oder entfernen"), onclick: onEditLinks }, "＋") : null]));
+}
 /** The same three labelled groups everywhere: Welt · Quellen · Status. Set links live in the sources group. */
 function metaGroups(it, onEditLinks) {
   const world = itemWorld(it);
   const group = (label, tags) => h("div", { class: "mg" }, h("span", { class: "mgl" }, label), h("div", { class: "mgt" }, tags));
-  const linkTags = (it.links || []).map(l => h("a", { class: "tag", href: l.url, target: "_blank", rel: "noopener noreferrer",
-    title: l.label || l.url, style: "text-decoration:none" }, l.provider || T("Set")));
   return h("div", { class: "metagroups" },
     world && cfg().worlds.length > 1 ? group(T("Welt"), h("span", { class: "tag", style: `color:${worldColor(world)};border-color:${worldColor(world)}` }, world.name)) : null,
-    group(T("Quellen"), [...it.sources.map(s => h("span", { class: "tag" }, s)), ...linkTags,
-      onEditLinks ? h("button", { class: "tag", style: "cursor:pointer;background:transparent;font:inherit", title: T("Link zu einem Set hinterlegen oder entfernen"), onclick: onEditLinks }, "＋") : null]),
+    sourceGroup(it, onEditLinks),
     group(T("Status"), statusTags(it).map(t => h("span", { class: "tag " + t.cls }, t.text))));
 }
 
 /** Add or remove the set links of a title: a Mediux set is added when its posters are applied, other sources by hand. */
 function editLinks(it, draw) {
+  const base = it.type === "collection" ? `/collection-links?id=${encodeURIComponent(it.id)}` : `/items/${it.id}/links`;
+  const sep = base.includes("?") ? "&" : "?";
   const provider = h("input", { type: "text", placeholder: T("Quelle (ThePosterDB, MediUX, …)") });
   const url = h("input", { type: "text", placeholder: "https://..." });
   const list = h("div", { style: "margin-top:10px" });
   const fillList = rows => fill(list, rows.length ? rows.map(x => h("div", { class: "row", style: "margin-top:6px;align-items:center;gap:8px" },
     h("a", { href: x.url, target: "_blank", rel: "noopener noreferrer", class: "grow", style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap", title: x.url }, `${x.provider}${x.label ? " – " + x.label : ""}`),
     h("button", { class: "btn sm danger", title: T("Link entfernen"), onclick: async () => {
-      try { const r = await api(`/items/${it.id}/links?url=` + encodeURIComponent(x.url), { method: "DELETE" }); it.links = r.links; fillList(r.links); if (draw) draw(it); }
+      try { const r = await api(base + sep + "url=" + encodeURIComponent(x.url), { method: "DELETE" }); it.links = r.links; fillList(r.links); if (draw) draw(it); }
       catch (e) { toast(e.message, "bad"); }
     } }, "✕"))) : h("div", { class: "hint" }, T("Noch keine Links hinterlegt.")));
   fillList(it.links || []);
@@ -1255,7 +1262,7 @@ function editLinks(it, draw) {
     h("label", { class: "f" }, T("Link")), url,
     h("div", { class: "row", style: "margin-top:10px" }, h("button", { class: "btn primary", onclick: async () => {
       try {
-        const r = await api(`/items/${it.id}/links`, { method: "POST", json: { provider: provider.value, url: url.value } });
+        const r = await api(base, { method: "POST", json: { provider: provider.value, url: url.value } });
         it.links = r.links; fillList(r.links); if (draw) draw(it); url.value = "";
         toast(T("Link gespeichert"), "ok");
       } catch (e) { toast(e.message, "bad"); }
@@ -1821,6 +1828,7 @@ function collectionBoxes(it, close) {
 async function openCollection(cid, opts = {}) {
   let data;
   try { data = await api("/collection?id=" + encodeURIComponent(cid)); } catch (e) { toast(e.message, "bad"); return; }
+  let colLinks = data.links || [];
   const scrim = h("div", { class: "scrim", onclick: e => { if (e.target === scrim) close(); } });
   const drawer = h("div", { class: "drawer" });
   scrim.append(drawer);
@@ -1840,6 +1848,7 @@ async function openCollection(cid, opts = {}) {
     try {
       for (let n = 0; n < 5; n++) {
         data = await api("/collection?id=" + encodeURIComponent(cid));
+        colLinks = data.links || [];
         if (changed.every(k => verOf(data, k) !== was[k])) break;
         await new Promise(r => setTimeout(r, 400));
       }
@@ -1847,23 +1856,43 @@ async function openCollection(cid, opts = {}) {
     } catch { close(); }
   };
   const startBuilder = start => openCollectionBuilder({ data, drawer, close, start, back: keys => matrixSwap(() => reload(Array.isArray(keys) ? keys : [])) });
-  const pill = h("span", {});
-  const refreshPill = () => {
-    const have = data.members.filter(m => m.slots.poster && m.slots.poster.exists).length, total = data.members.length;
-    pill.className = "pill " + (have === total ? "ok" : "warn"); pill.textContent = have === total ? T("vollständig ({0})", total) : T("{0} von {1} Postern", have, total);
-  };
-  const onChange = it => { const k = data.members.findIndex(x => x.id === it.id); if (k >= 0) data.members[k] = it; refreshPill(); };
+  let refreshStatus = () => {};
+  const onChange = it => { const k = data.members.findIndex(x => x.id === it.id); if (k >= 0) data.members[k] = it; refreshStatus(); };
   function draw() {
     const total = data.members.length;
-    refreshPill();
+    const world = itemWorld({ world: data.world });
+    const group = (label, tags) => h("div", { class: "mg" }, h("span", { class: "mgl" }, label), h("div", { class: "mgt" }, tags));
+    const statusCount = h("span", {});
+    const updateStatus = () => {
+      const missing = data.members.filter(m => !(m.slots.poster && m.slots.poster.exists)).length + (data.poster && !data.poster.exists ? 1 : 0);
+      statusCount.className = "tag " + (missing ? "bad" : "ok");
+      statusCount.textContent = missing ? TP(missing, "{0} Kachel fehlt", "{0} Kacheln fehlen") : T("vollständig");
+    };
+    updateStatus(); refreshStatus = updateStatus;
+    const ctx = { type: "collection", id: cid, title: data.title, links: colLinks };
+    let srcEl = sourceGroup({ ...ctx, links: colLinks, sources: [T("Plex")] }, () => editLinks(ctx, renderSources));
+    const renderSources = it => {
+      if (it && it.links) colLinks = it.links;
+      const next = sourceGroup({ ...ctx, links: colLinks, sources: [T("Plex")] }, () => editLinks(ctx, renderSources));
+      srcEl.replaceWith(next); srcEl = next;
+    };
+    const meta = h("div", { class: "metagroups" },
+      world && cfg().worlds.length > 1 ? group(T("Welt"), h("span", { class: "tag", style: `color:${worldColor(world)};border-color:${worldColor(world)}` }, world.name)) : null,
+      srcEl,
+      group(T("Status"), [
+        statusCount,
+        data.poster ? h("span", { class: "tag " + (data.poster.exists ? "ok" : "warn"), title: T("Das Poster der Collection selbst (Kometa-Asset im Collection-Ordner)") },
+          data.poster.exists ? T("Collection-Poster ✓") : T("Collection-Poster fehlt")) : null]));
+    const pseudo = { type: "collection", id: cid, title: data.title, kind: data.kind, first: data.members[0] };
     fill(drawer,
       h("header", {}, h("button", { class: "btn ghost", "aria-label": T("Schließen"), onclick: close }, "✕"),
-        h("div", { class: "grow" }, h("h2", {}, data.title), h("div", { class: "hint", style: "margin:2px 0" }, T("Plex-Collection · "), pill,
-      data.poster ? [" · ", h("span", { class: "pill " + (data.poster.exists ? "ok" : "warn"), title: T("Das Poster der Collection selbst (Kometa-Asset im Collection-Ordner)") }, data.poster.exists ? T("Collection-Poster ✓") : T("Collection-Poster fehlt"))] : null))),
+        h("div", { class: "grow" }, h("h2", {}, data.title), h("div", { class: "hint", style: "margin:2px 0" }, T("Plex-Collection")), meta)),
       h("div", { class: "body" },
-        h("p", { class: "hint", style: "margin-top:0" }, T("Poster auf eine Kachel ziehen oder anklicken, um es zu ersetzen. Mehrere Dateien, Ordner oder eine ZIP lassen sich über „Poster hochladen“ den Titeln zuordnen.")),
+        h("p", { class: "hint", style: "margin-top:0" }, T("Poster auf eine Kachel ziehen oder anklicken, um es zu ersetzen. Mehrere Dateien, Ordner oder eine ZIP lassen sich über „Set hochladen“ den Titeln zuordnen.")),
         h("div", { class: "row wrap", style: "margin-bottom:16px" },
-          h("button", { class: "btn sm primary", onclick: () => pickFiles(f => importFiles(f, null, reload), true) }, icon("upload", 14), T("Poster hochladen")),
+          h("button", { class: "btn sm primary", title: T("Ordner oder ZIP mit den Postern dieser Collection"), onclick: () => pickFiles(f => importFiles(f, null, reload, null, null, { collection: cid }), true) }, icon("upload", 14), T("Set hochladen")),
+          h("button", { class: "btn sm", title: T("ThePosterDB durchsuchen: dort ein Set herunterladen und hier ablegen"), onclick: () => openPosterDbSet(pseudo, reload) }, icon("search", 14), T("ThePosterDB")),
+          h("button", { class: "btn sm", title: T("MediUX-Collection-Set-Link einfügen: Collection-Poster und die Poster der enthaltenen Titel"), onclick: () => openCollectionMediux(data, reload) }, icon("search", 14), T("MediUX")),
           h("button", { class: "btn sm", title: T("Alle Titel dieser Collection in einem Look bauen"), onclick: () => startBuilder() }, icon("build", 14), T("Bauen")),
           h("button", { class: "btn sm", title: T("Diese Collection nicht mehr anzeigen (z. B. eine Sammel-Collection, die keine Reihe ist). Wieder einblenden: Einstellungen → Bibliotheken"),
             onclick: async () => { try { await api("/collections/hidden", { json: { id: cid, hidden: true, title: data.title, count: total } }); S.st.config.hidden_collections = [...(S.st.config.hidden_collections || []), { id: cid, title: data.title, count: total }]; toast(T("Collection ausgeblendet"), "ok"); close(); } catch (e) { toast(e.message, "bad"); } } }, T("Ausblenden"))),
@@ -1871,6 +1900,12 @@ async function openCollection(cid, opts = {}) {
   }
   draw();
   if (opts.build) startBuilder(opts.start);
+}
+
+/** MediUX for a collection: a Collection Set carries the collection poster and one poster per movie. */
+function openCollectionMediux(data, reload) {
+  const ctx = { type: "collection", id: data.id, title: data.title, kind: data.kind, world: data.world };
+  const m = modal(T("MediUX – Collection „{0}“", data.title), mediuxPanel(ctx, null, reload, () => m.close()));
 }
 
 /** Use one existing asset for many tiles of the title at once (e.g. poster -> Season00 … Season50), named Kometa-conform. */
@@ -1951,7 +1986,9 @@ async function uploadSlot(it, slot, files, draw, origin) {
 }
 
 function modal(title, body, footer) {
-  const wrap = h("div", { class: "modalwrap", onclick: e => { if (e.target === wrap) close(); } });
+  // stack above whatever is already open (the poster preview is a .lightbox at z-index 80)
+  const top = Math.max(60, ...[...document.querySelectorAll(".modalwrap")].map(el => parseInt(getComputedStyle(el).zIndex, 10) || 0));
+  const wrap = h("div", { class: "modalwrap", style: `z-index:${top + 1}`, onclick: e => { if (e.target === wrap) close(); } });
   const onKey = e => { if (e.key === "Escape" && !e.defaultPrevented && [...document.querySelectorAll(".modalwrap")].pop() === wrap) { e.preventDefault(); close(); } };
   const close = () => { document.removeEventListener("keydown", onKey); wrap.remove(); };
   document.addEventListener("keydown", onKey);
@@ -2189,7 +2226,8 @@ function mediuxPanel(it, slot, draw, done, pick) {
   })();
   const { zone } = posterDropZone("MediUX", it, slot, draw, done, pick);
   return h("div", { class: "tpdb" },
-    coll || pick ? null : mediuxPull(it, draw, done),
+    pick || (coll && it.kind === "show") ? null : mediuxPull(it, draw, done),
+    coll && it.kind === "show" ? h("p", { class: "hint" }, T("Für Serien-Sammlungen gibt es keine Mediux-Collection-Sets. Verlinke die Sammlung über die Quellen-Leiste; die einzelnen Serien haben eigene Mediux-Seiten.")) : null,
     h("ol", { class: "tpsteps" },
       h("li", {}, T("Oder die Seite dieses Titels auf MediUX öffnen, Poster oder Set wählen und herunterladen.")),
       h("li", {}, pick ? T("Das heruntergeladene Bild danach hier ablegen oder wählen: es wird als Hintergrund dieses Posters übernommen und erst mit dem fertigen Poster gespeichert.") : movie ? T("Die heruntergeladene Datei danach hier hochladen oder ablegen: p5assets benennt sie Kometa-konform und legt sie ab.")
@@ -2200,8 +2238,11 @@ function mediuxPanel(it, slot, draw, done, pick) {
     movie || pick ? zone : null);
 }
 
-/** Pull a whole Show or Movie Set by link: preview its posters, then store poster + season posters in one go. */
+/** Pull a whole Show/Movie Set or a Collection Set by link: preview its posters, then store everything in one go. */
 function mediuxPull(it, draw, done) {
+  const isCol = it.type === "collection";
+  const base = isCol ? `/collection-mediux-set?id=${encodeURIComponent(it.id)}` : `/items/${it.id}/mediux-set`;
+  const progress = isCol ? `/collection-mediux-set/progress?id=${encodeURIComponent(it.id)}` : `${base}/progress`;
   const url = h("input", { type: "text", placeholder: "https://mediux.io/sets/12345", "aria-label": T("Mediux-Set-Link") });
   const out = h("div", { style: "margin-top:8px" });
   const load = h("button", { class: "btn sm primary" }, T("Set laden"));
@@ -2212,19 +2253,23 @@ function mediuxPull(it, draw, done) {
     found = null;
     fill(out, h("div", { class: "hint" }, h("span", { class: "spin" }), " " + T("Set wird geladen …")));
     try {
-      const r = await api(`/items/${it.id}/mediux-set?url=` + encodeURIComponent(value));
+      const r = await api(base + (isCol ? "&url=" : "?url=") + encodeURIComponent(value));
       found = { ...r, url: value };
-      const figures = r.slots.map(x => h("figure", { style: "margin:0;flex:0 0 88px" },
+      const preview = isCol
+        ? (r.entries || []).map(e => ({ image: e.image, label: e.kind === "collection" ? T("Collection-Poster") : `${e.title}${e.year ? ` (${e.year})` : ""}` }))
+        : (r.slots || []).map(x => ({ image: x.image, label: slotLabel(x.slot, it.type) }));
+      const figures = preview.map(x => h("figure", { style: "margin:0;flex:0 0 88px" },
         h("img", { src: "/api/proxy?url=" + encodeURIComponent(x.image.preview), alt: "", loading: "lazy", style: "width:88px;height:132px;object-fit:cover;border-radius:6px;display:block;background:rgba(127,127,127,.15)" }),
-        h("figcaption", { style: "font-size:11px;text-align:center;margin-top:3px;opacity:.75" }, slotLabel(x.slot, it.type))));
+        h("figcaption", { style: "font-size:11px;text-align:center;margin-top:3px;opacity:.75", title: x.label }, x.label)));
       fill(out,
         h("div", { class: "row wrap", style: "align-items:baseline;gap:8px" },
           h("b", {}, r.set_title || T("Mediux-Set")),
           h("span", { class: "hint", style: "margin:0" }, r.creator ? T("von {0}", r.creator) : "")),
         r.same_title === false ? h("div", { class: "status bad" }, T("Das Set gehört zu „{0} ({1})“ und nicht zu diesem Titel.", r.title, r.year)) : null,
         figures.length ? h("div", { style: "display:flex;gap:8px;overflow-x:auto;margin:8px 0;padding-bottom:4px" }, figures) : null,
+        isCol && r.unmatched && r.unmatched.length ? h("div", { class: "hint" }, T("Nicht im Set: {0}", r.unmatched.map(x => `${x.title}${x.year ? ` (${x.year})` : ""}`).join(", "))) : null,
         figures.length ? h("button", { class: "btn primary sm", onclick: apply }, T("Set übernehmen") + " (" + figures.length + ")")
-          : h("div", { class: "hint" }, T("Dieses Set enthält keine Poster für diesen Titel.")));
+          : h("div", { class: "hint" }, isCol ? T("Keine Poster aus diesem Set passen zu den Titeln dieser Collection.") : T("Dieses Set enthält keine Poster für diesen Titel.")));
     } catch (e) { fill(out, h("div", { class: "status bad" }, e.message)); }
   };
   const apply = async () => {
@@ -2234,11 +2279,11 @@ function mediuxPull(it, draw, done) {
     const prog = h("div", { class: "hint", style: "margin-top:8px" }, T("Set wird übernommen …"));
     out.append(prog);
     try {
-      const start = await api(`/items/${it.id}/mediux-set`, { method: "POST", json: { url: found.url } });
+      const start = await api(base, { method: "POST", json: { url: found.url } });
       prog.textContent = `0 / ${start.total}`;
       const poll = async () => {
         let p;
-        try { p = await api(`/items/${it.id}/mediux-set/progress`); }
+        try { p = await api(progress); }
         catch (e) { prog.remove(); toast(e.message, "bad"); if (btn) btn.disabled = false; return; }
         if (p.state === "running") { prog.textContent = `${p.done} / ${p.total}`; setTimeout(poll, 450); return; }
         prog.remove();
@@ -2246,7 +2291,8 @@ function mediuxPull(it, draw, done) {
         if (p.written && p.written.length) {
           toast(T("{0} Poster übernommen", p.written.length), "ok");
           done();
-          if (p.item) draw ? draw(p.item) : loadItems().then(renderGrid);
+          if (isCol) { if (draw) draw(); }
+          else if (p.item) draw ? draw(p.item) : loadItems().then(renderGrid);
           if (p.trash) undoToast(T("Mediux-Set übernommen"), p, draw);
         }
         if (p.failed && p.failed.length) toast(T("{0} Poster konnten nicht geladen werden", p.failed.length), "bad");
@@ -2260,7 +2306,9 @@ function mediuxPull(it, draw, done) {
   return h("div", { class: "mpull" },
     h("label", { class: "f" }, T("Mediux-Set-Link")),
     h("div", { class: "row wrap" }, h("div", { class: "grow", style: "min-width:220px" }, url), load),
-    h("p", { class: "hint", style: "margin:6px 0 0" }, T("Poster und Staffelposter kommen direkt aus dem öffentlichen Mediux-API und werden Kometa-konform abgelegt.")),
+    h("p", { class: "hint", style: "margin:6px 0 0" }, isCol
+      ? T("Collection-Poster und die Poster der enthaltenen Titel kommen direkt aus dem öffentlichen Mediux-API.")
+      : T("Poster und Staffelposter kommen direkt aus dem öffentlichen Mediux-API und werden Kometa-konform abgelegt.")),
     out);
 }
 

@@ -652,8 +652,8 @@ def parse_mediux_set(url: str) -> tuple[str | None, int] | None:
         return None
     parts = [p for p in u.path.split("/") if p]
     kind = None
-    if parts and parts[0] in ("show-set", "movie-set"):
-        kind = "show" if parts[0] == "show-set" else "movie"
+    if parts and parts[0] in ("show-set", "movie-set", "collection-set"):
+        kind = {"show-set": "show", "movie-set": "movie", "collection-set": "collection"}[parts[0]]
         parts = parts[1:]
     elif parts and parts[0] in ("sets", "set"):
         parts = parts[1:]
@@ -697,10 +697,11 @@ async def _mediux_get(path: str) -> dict:
 
 
 def _mediux_normalize(data: dict) -> dict:
-    kind = "movie" if str(data.get("kind") or "").casefold() == "movieset" else "show"
-    media = data.get("movie") if kind == "movie" else data.get("show")
+    kind_name = str(data.get("kind") or "").casefold()
+    kind = "collection" if kind_name == "collectionset" else "movie" if kind_name == "movieset" else "show"
+    media = data.get(kind)
     if not isinstance(media, dict):
-        media = data.get("show") or data.get("movie") or {}
+        media = data.get("show") or data.get("movie") or data.get("collection") or {}
     seasons = []
     for s in media.get("seasons") or []:
         number = s.get("seasonNumber")
@@ -708,10 +709,16 @@ def _mediux_normalize(data: dict) -> dict:
         if isinstance(number, int) and image:
             seasons.append({"number": number, "image": image})
     seasons.sort(key=lambda s: s["number"])
+    members = []
+    if kind == "collection":
+        for m in media.get("movies") or media.get("shows") or []:
+            image = _mediux_image(m.get("poster"))
+            if isinstance(m.get("id"), int) and image:
+                members.append({"id": m["id"], "title": m.get("title") or "", "year": m.get("year"), "image": image})
     return {"kind": kind, "id": data.get("id"), "title_id": media.get("id"), "set_title": data.get("title") or "",
             "creator": (data.get("creator") or {}).get("username") or "", "language": data.get("language") or "",
             "updated": data.get("updatedAt") or "", "title": media.get("title") or "", "year": media.get("year"),
-            "poster": _mediux_image(media.get("poster")), "seasons": seasons}
+            "poster": _mediux_image(media.get("poster")), "seasons": seasons, "members": members}
 
 
 async def mediux_set(url: str) -> dict:
@@ -720,7 +727,8 @@ async def mediux_set(url: str) -> dict:
     if not parsed:
         raise ValueError(tr("Das ist kein Mediux-Set-Link. Beispiel: https://mediux.io/sets/12345"))
     kind, set_id = parsed
-    paths = [f"/{kind}-set/{set_id}"] if kind else [f"/show-set/{set_id}", f"/movie-set/{set_id}"]
+    paths = ([f"/{kind}-set/{set_id}"] if kind
+             else [f"/show-set/{set_id}", f"/movie-set/{set_id}", f"/collection-set/{set_id}"])
     data = None
     for path in paths:
         try:

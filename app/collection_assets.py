@@ -110,7 +110,7 @@ def _state_of(folder: Path | None, name: str) -> dict:
             "file": poster.name if poster else None, "size": st.st_size if st else 0}
 
 
-def write_poster(world: dict, name: str, data: bytes, create: bool, undo: dict) -> tuple[Path | None, str]:
+def write_poster(world: dict, name: str, data: bytes, create: bool, undo: dict, gid: str | None = None) -> tuple[Path | None, str]:
     """Store the poster of a collection. Returns (path, reason): path None with reason "folder" when the folder is missing and may not be created yet."""
     root = root_for(world)
     if root is None:
@@ -123,7 +123,8 @@ def write_poster(world: dict, name: str, data: bytes, create: bool, undo: dict) 
             return None, "folder"
         folder = root / safe_name(name)
     body, ext = uploads.normalize_image(data, config.get()["assets"]["convert_to_jpg"])
-    gid = trash.begin("replace", item_id=None, world=world.get("id"), title=name, slot="poster", type="collection")
+    if gid is None:
+        gid = trash.begin("replace", item_id=None, world=world.get("id"), title=name, slot="poster", type="collection")
     undo["gid"] = gid
     folder.mkdir(parents=True, exist_ok=True)
     kept = set()
