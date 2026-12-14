@@ -498,6 +498,8 @@
 "PNG/WebP immer nach JPG konvertieren": "Always convert PNG/WebP to JPG",
 "Standardmäßig bleiben JPG und PNG unverändert": "By default, JPG and PNG stay unchanged",
 "Specials (Season00) nicht überwachen": "Do not monitor Specials (Season00)",
+"Provider-ID in neuen Ordnernamen ([tmdb-123])": "Provider ID in new folder names ([tmdb-123])",
+"Nur nötig, wenn Kometa fehlende Medienordner über die TMDb/TVDB/IMDb-ID zuordnet. Bestehende Ordner bleiben unverändert.": "Only needed when Kometa matches missing media folders by TMDb/TVDB/IMDb ID. Existing folders stay unchanged.",
 "Instanzen": "Instances",
 "Ziehen oder antippen": "Drag or tap",
 "Hierher zurückziehen": "Drag back here",

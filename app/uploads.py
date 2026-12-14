@@ -71,11 +71,17 @@ def write_assets(item: dict, slots: list[str], data: bytes, undo: dict | None = 
     from . import (
         scanner,  # late import: scanner does not import uploads, keeps the module graph simple
     )
-    if not index.knows(item["folder"]):
+    ids = item.get("ids") or {}
+    folder = index.resolve(item["folder"], ids) or item.get("asset_folder") or item["folder"]
+    if not index.knows(folder):
         # new title (or a folder created outside p5assets since the last scan): look again once before creating one
         index = kometa.get_index(root, acfg["asset_folders"], depth, fresh=True)
+        folder = index.resolve(item["folder"], ids) or folder
+    if not index.knows(folder):
+        # only when the setting is on: a new folder carries the provider ID, so an ID match finds it after a media rename
+        folder = kometa.folder_with_id(folder, ids, item.get("type", ""), bool(acfg.get("provider_ids")))
     # the "where do new folders go" heuristic walks all titles – only needed for a title without a folder
-    base = index.base_dir(item["folder"], root) if index.knows(item["folder"]) else (scanner.preferred_base(item) or root)
+    base = index.base_dir(folder, root) if index.knows(folder) else (scanner.preferred_base(item) or root)
 
     # everything this call replaces is kept in the trash for 30 days: one group = one undoable operation
     gid = trash.begin("replace", item_id=item.get("id"), world=item.get("world"), title=item.get("title"), slot=", ".join(slots), type=item.get("type"))
@@ -109,9 +115,12 @@ def write_assets(item: dict, slots: list[str], data: bytes, undo: dict | None = 
             out.append(target)
         return out
 
-    written = put(item["folder"], base)
+    written = put(folder, base)
     for mirror in item.get("mirror_folders") or []:
-        put(mirror, index.base_dir(mirror, base))  # next to the primary folder unless it already exists elsewhere
+        mfolder = index.resolve(mirror, ids) or mirror
+        if not index.knows(mfolder):
+            mfolder = kometa.folder_with_id(mfolder, ids, item.get("type", ""), bool(acfg.get("provider_ids")))
+        put(mfolder, index.base_dir(mfolder, base))  # next to the primary folder unless it already exists elsewhere
     return written
 
 
@@ -119,8 +128,9 @@ def mirror_files(item: dict, slot: str) -> list[Path]:
     """Existing files of a slot in the mirror folders (used to keep deletes in sync)."""
     cfg = config.get()
     root = Path(item["assets_path"])
+    ids = item.get("ids") or {}
     index = kometa.get_index(root, cfg["assets"]["asset_folders"], item.get("search_depth", 3))
-    return [p for m in item.get("mirror_folders") or [] if (p := index.slots(m).get(slot))]
+    return [p for m in item.get("mirror_folders") or [] if (p := index.slots(index.resolve(m, ids) or m).get(slot))]
 
 
 def write_asset(item: dict, slot: str, data: bytes) -> Path:

@@ -1509,7 +1509,7 @@ def _orphans(world_id: str) -> tuple[dict, list[dict], str]:
     known: set[str] = set()
     for it in scanner.STATE["items"]:
         if it["world"] == w["id"]:
-            known.update(x.casefold() for x in [it["folder"], *(it.get("arr_folders") or []), *(it.get("mirror_folders") or [])] if x)
+            known.update(x.casefold() for x in [it["folder"], it.get("asset_folder"), *(it.get("arr_folders") or []), *(it.get("mirror_folders") or [])] if x)
     out = []
     for key, d in index.dirs.items():
         if key in known or (col_root and (d == col_root or col_root in d.parents)):

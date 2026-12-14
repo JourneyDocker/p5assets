@@ -30,6 +30,8 @@ DEFAULTS: dict = {
         "asset_folders": True,
         "convert_to_jpg": False,
         "ignore_specials": False,
+        # new folders carry the provider ID (Name [tmdb-123]); off by default, only needed for an ID match in Kometa
+        "provider_ids": False,
     },
     "apis": {"tmdb": "", "tvdb": "", "tvdb_pin": "", "fanart": "", "language": "de"},
     "scan_interval_minutes": 60,
@@ -94,6 +96,9 @@ WORLD_HUES = [140, 205, 355, 30, 270, 320, 170, 55, 240, 195]
 def normalize(cfg: dict, legacy_path: str | None = None) -> bool:
     """Make worlds/arr/libraries consistent. Returns True if something was changed."""
     changed = False
+    assets = cfg.setdefault("assets", {})
+    if not isinstance(assets.get("provider_ids"), bool):
+        assets["provider_ids"] = False; changed = True
     if not cfg["worlds"]:
         cfg["worlds"] = [{"id": "w1", "name": "Standard",
                           "assets_path": legacy_path or os.environ.get("P5_ASSETS_DIR", "/assets")}]

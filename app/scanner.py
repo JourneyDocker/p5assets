@@ -72,8 +72,12 @@ def render(msg) -> str:
 
 
 def build_slots(item: dict, index: kometa.AssetIndex, ignore_specials: bool) -> None:
-    """Compute slot state. Known slots count towards "missing"; further existing seasons are extras."""
-    files = index.slots(item["folder"])
+    """Compute slot state. Known slots count towards "missing"; further existing seasons are extras. The
+    provider-ID lookup for ``asset_folder`` is reading only; whether a *new* folder gets a suffix is a setting."""
+    ids = item.get("ids") or {}
+    # exact media folder name first, else the folder carrying one of the title's provider IDs
+    item["asset_folder"] = index.resolve(item["folder"], ids) or item["folder"]
+    files = index.slots(item["asset_folder"])
     known = ["poster"]
     if item["type"] == "show":
         for s in item["seasons"]:
@@ -99,11 +103,11 @@ def build_slots(item: dict, index: kometa.AssetIndex, ignore_specials: bool) -> 
                 slots[key] = {**_slot_info(f, index.root), "extra": True}
     # copies in the mirror folders (Coming-Soon placeholders), shown in the preview
     for mirror in item.get("mirror_folders") or []:
-        for key, f in index.slots(mirror).items():
+        for key, f in index.slots(index.resolve(mirror, ids) or mirror).items():
             if key in slots and slots[key].get("exists"):
                 slots[key].setdefault("mirrors", []).append(_rel(f, index.root))
     item["slots"] = slots
-    item["dupes"] = [_rel(p, index.root) for p in index.duplicates(item["folder"])] if item["folder"] else []
+    item["dupes"] = [_rel(p, index.root) for p in index.duplicates(item["asset_folder"])] if item["asset_folder"] else []
     item["missing"] = sum(1 for k in known if not slots[k]["exists"])
     # only what Plex really has (series poster + seasons Plex knows): for the tab "In Plex, Poster fehlt"
     item["missing_plex"] = sum(1 for k in known if not slots[k]["exists"] and k not in arr_only) if item["in_plex"] else 0

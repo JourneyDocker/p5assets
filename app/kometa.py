@@ -10,7 +10,8 @@ or flat (``asset_folders: false``)::
     <assets>/<Media Folder Name>.jpg
     <assets>/<Media Folder Name>_Season01.jpg
 
-The name has to match the folder the media lives in on disk.
+The name has to match the folder the media lives in on disk. New folders additionally carry the provider
+ID of the title (``Heat (1995) [tmdb-949]``), so an ID match still finds them after a media folder was renamed.
 """
 from __future__ import annotations
 
@@ -84,6 +85,60 @@ def asset_target(root: Path, folder_name: str, season: int | None, folders: bool
     return root / f"{folder_name}{suffix}{ext}"
 
 
+# -------------------------------------------------- provider-ID suffixes ---
+# A folder created by p5assets may carry the provider ID of its title (``Heat (1995) [tmdb-949]``). Kometa can
+# then match by ID when the media folder was renamed; the plain media folder name stays the exact match.
+# Writing a suffix is opt-in (``assets.provider_ids``); both bracket styles are read either way, so folders
+# renamed by hand (``{tmdb-…}``) keep working after the setting is turned off again.
+_ID_SUFFIX = re.compile(r"\s*[\[{]\s*(tmdb|tvdb|imdb)\s*-\s*([0-9A-Za-z]+)\s*[\]}]\s*$", re.IGNORECASE)
+_ID_ANY = re.compile(r"[\[{]\s*(?:tmdb|tvdb|imdb)\s*-\s*[0-9A-Za-z]+\s*[\]}]", re.IGNORECASE)
+_ID_ORDER = {"movie": ("tmdb", "imdb"), "show": ("tvdb", "tmdb", "imdb")}
+_ID_MAX_NAME = 240      # file systems allow 255 bytes per name
+
+
+def provider_id(provider: str, value) -> str:
+    """A provider ID as it is written into a folder name: ``123``, ``tt0113277``."""
+    v = re.sub(r"[^0-9A-Za-z]", "", str(value or ""))
+    return f"tt{v}" if provider == "imdb" and v.isdigit() else v
+
+
+def id_pairs(ids: dict | None, kind: str = "") -> list[tuple[str, str]]:
+    """The title's provider IDs, in the order a folder suffix should prefer them."""
+    ids = ids or {}
+    order = [p for p in _ID_ORDER.get(kind, ()) if ids.get(p)]
+    rest = sorted(p for p in ids if ids.get(p) and p not in order and p in ("tmdb", "tvdb", "imdb"))
+    out: list[tuple[str, str]] = []
+    for provider in [*order, *rest]:
+        value = provider_id(provider, ids[provider])
+        if value and not any(p == provider and v.casefold() == value.casefold() for p, v in out):
+            out.append((provider, value))
+    return out
+
+
+def split_id_suffix(name: str) -> tuple[str, str] | None:
+    """("tmdb", "949") for ``Heat (1995) [tmdb-949]`` or ``… {tmdb-949}``, else None."""
+    m = _ID_SUFFIX.search(name or "")
+    if not m:
+        return None
+    provider = m.group(1).casefold()
+    return provider, provider_id(provider, m.group(2))
+
+
+def has_id_suffix(name: str) -> bool:
+    return bool(_ID_ANY.search(name or ""))
+
+
+def folder_with_id(name: str, ids: dict | None, kind: str = "", enabled: bool = False) -> str:
+    """``Heat (1995)`` -> ``Heat (1995) [tmdb-949]`` when the setting is on. Unchanged without an ID or with a suffix."""
+    if not name or not enabled or has_id_suffix(name):
+        return name
+    for provider, value in id_pairs(ids, kind):
+        suffix = f" [{provider}-{value}]"
+        if len(name) + len(suffix) <= _ID_MAX_NAME:
+            return f"{name}{suffix}"
+    return name
+
+
 class AssetIndex:
     """Index of existing asset folders / flat files below the assets root."""
 
@@ -94,6 +149,7 @@ class AssetIndex:
         self.dirs: dict[str, Path] = {}      # folder name (casefold) -> dir
         self.flat: dict[str, Path] = {}      # file stem (casefold) -> file
         self.dupes: dict[str, list[Path]] = {}  # same folder name found deeper
+        self.by_id: dict[tuple[str, str], str] = {}  # (provider, id) -> folder name / file stem
         self._build()
 
     def _build(self) -> None:
@@ -118,10 +174,16 @@ class AssetIndex:
                             self.dupes.setdefault(key, []).append(e)
                         else:
                             self.dirs[key] = e
+                        parsed = split_id_suffix(name)
+                        if parsed:
+                            self.by_id.setdefault((parsed[0], parsed[1].casefold()), name)
                     if level < self.depth:
                         queue.append((e, level + 1))
                 elif e.suffix.lower() in IMAGE_EXTS and not self.folders:
                     self.flat.setdefault(e.stem.casefold(), e)
+                    parsed = split_id_suffix(e.stem)
+                    if parsed:
+                        self.by_id.setdefault((parsed[0], parsed[1].casefold()), e.stem)
 
     def knows(self, folder_name: str) -> bool:
         """True if the title already has a folder (folder mode) / files (flat mode) in the index."""
@@ -129,12 +191,31 @@ class AssetIndex:
             return False
         return folder_name.casefold() in self.dirs if self.folders else bool(self.slots(folder_name))
 
+    def resolve(self, folder_name: str, ids: dict | None = None) -> str:
+        """The asset folder to use for a title: its exact media folder name first, then a folder carrying
+        one of its provider IDs (``Heat (1995) [tmdb-949]``). Empty when neither exists yet."""
+        if not folder_name:
+            return ""
+        pool = self.dirs if self.folders else self.flat
+        if folder_name.casefold() in pool:
+            return folder_name
+        for provider, value in id_pairs(ids):
+            hit = self.by_id.get((provider, value.casefold()))
+            if hit:
+                return hit
+        return ""
+
     def note_written(self, folder_name: str, target: Path) -> None:
         """Keep the cached index current after a file was written – no re-scan of the whole assets folder."""
         if self.folders:
             self.dirs.setdefault(folder_name.casefold(), target.parent)
+            name = target.parent.name
         else:
             self.flat[target.stem.casefold()] = target
+            name = target.stem
+        parsed = split_id_suffix(name)
+        if parsed:
+            self.by_id.setdefault((parsed[0], parsed[1].casefold()), name)
 
     def duplicates(self, folder_name: str) -> list[Path]:
         return self.dupes.get(folder_name.casefold(), [])

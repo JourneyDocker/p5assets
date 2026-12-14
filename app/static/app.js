@@ -2750,7 +2750,7 @@ function scanSig() {
     libs: c.libraries.map(l => [l.key, l.enabled, l.world]),
     worlds: c.worlds.map(w => [w.id, w.assets_path, w.search_depth, w.mirror_coming_soon, w.collections_dir]),
     arr: c.arr.map(a => [a.id, a.kind, a.name, a.url, a.api_key, a.world, a.hide_unmonitored]),
-    assets: [c.assets.asset_folders, c.assets.ignore_specials],
+    assets: [c.assets.asset_folders, c.assets.ignore_specials, c.assets.provider_ids],
   });
 }
 
@@ -3047,6 +3047,7 @@ function wWorlds(nav, c) {
     mkOpt("asset_folders", T("Ein Ordner pro Titel (asset_folders: true)"), T("Ordner/poster.jpg, Ordner/Season01.jpg – Kometa-Standard")),
     mkOpt("convert_to_jpg", T("PNG/WebP immer nach JPG konvertieren"), T("Standardmäßig bleiben JPG und PNG unverändert")),
     mkOpt("ignore_specials", T("Specials (Season00) nicht überwachen"), T("Fehlende Specials-Poster werden dann ignoriert")),
+    mkOpt("provider_ids", T("Provider-ID in neuen Ordnernamen ([tmdb-123])"), T("Nur nötig, wenn Kometa fehlende Medienordner über die TMDb/TVDB/IMDb-ID zuordnet. Bestehende Ordner bleiben unverändert.")),
     nav(next));
 }
 

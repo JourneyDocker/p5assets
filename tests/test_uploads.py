@@ -3,7 +3,7 @@ import zipfile
 
 import pytest
 
-from app import uploads
+from app import config, kometa, trash, uploads
 
 
 def _png():
@@ -30,6 +30,29 @@ def test_zip_import_flattens_unsafe_names_and_skips_junk():
     assert [e["name"] for e in entries] == ["evil/Show (2020)/poster.png"]
     assert entries[0]["title"] == "Show" and entries[0]["year"] == 2020
     uploads.drop_session(sid)
+
+
+def test_write_assets_provider_id_suffix_is_opt_in(tmp_path, monkeypatch):
+    base = tmp_path / "assets"
+    base.mkdir()
+    cfg = {"assets": {"asset_folders": True, "convert_to_jpg": False, "provider_ids": False, "ignore_specials": False}}
+    monkeypatch.setattr(config, "get", lambda: cfg)
+    monkeypatch.setattr(trash, "_root", lambda: tmp_path / "trash")
+    kometa.drop_indexes()
+    item = {"id": "hd-1", "world": "hd", "type": "movie", "title": "Heat", "year": 1995,
+            "folder": "Heat (1995)", "assets_path": str(base), "search_depth": 3,
+            "ids": {"tmdb": "949"}, "slots": {}, "mirror_folders": []}
+    assert uploads.write_assets(item, ["poster"], _png())[0] == base / "Heat (1995)" / "poster.png"
+
+    cfg["assets"]["provider_ids"] = True
+    kometa.drop_indexes()
+    dune = {**item, "id": "hd-2", "title": "Dune", "year": 2021, "folder": "Dune (2021)", "ids": {"tmdb": "438631"}}
+    path = uploads.write_assets(dune, ["poster"], _png())[0]
+    assert path == base / "Dune (2021) [tmdb-438631]" / "poster.png"
+    # after a fresh scan the ID folder is found again instead of a second one being created
+    kometa.drop_indexes()
+    assert uploads.write_assets(dune, ["poster"], _png())[0] == path
+    assert sorted(p.name for p in base.iterdir()) == ["Dune (2021) [tmdb-438631]", "Heat (1995)"]
 
 
 def test_bad_zip_and_bad_session():

@@ -442,6 +442,24 @@ def test_collection_poster_endpoints_and_orphans(tmp_path, monkeypatch):
     assert [o["name"] for o in main._orphans("hd")[1]] == ["Lost (1999)"]
 
 
+def test_orphans_keep_folders_that_carry_a_provider_id(tmp_path, monkeypatch):
+    base = tmp_path / "HD"
+    folder = base / "Filme" / "Heat (1995) [tmdb-949]"
+    folder.mkdir(parents=True)
+    (folder / "poster.jpg").write_bytes(b"x")
+    it = _film(1, "Heat", 1995, [])
+    it["asset_folder"] = folder.name
+    monkeypatch.setitem(scanner.STATE, "items", [it])
+    monkeypatch.setitem(scanner.STATE, "scanned_at", 1)
+    monkeypatch.setitem(scanner.STATE, "error", None)
+    monkeypatch.setitem(scanner.STATE, "failed", {})
+    world = {"id": "hd", "name": "HD", "assets_path": str(base), "collections_dir": ""}
+    monkeypatch.setattr(main, "_world", lambda w=None: world)
+    monkeypatch.setattr(main.config, "get", lambda: {"worlds": [world], "assets": {"asset_folders": True}, "apis": {}, "plex": {}})
+    kometa.drop_indexes()
+    assert main._orphans("hd")[1] == []
+
+
 def test_import_recognises_collection_posters_and_applies_them(tmp_path, monkeypatch):
     base = tmp_path / "HD"
     (base / "Collections" / "Odyssey Saga").mkdir(parents=True)

@@ -21,6 +21,50 @@ def test_media_folder_name():
     assert kometa.media_folder_name("", False) == ""
 
 
+def test_provider_id_suffix_helpers():
+    assert kometa.split_id_suffix("Heat (1995) [tmdb-949]") == ("tmdb", "949")
+    assert kometa.split_id_suffix("The Expanse (2015) {tvdb-280619}") == ("tvdb", "280619")
+    assert kometa.split_id_suffix("Film [imdb-0113277]") == ("imdb", "tt0113277")
+    assert kometa.split_id_suffix("Heat (1995)") is None
+    assert kometa.split_id_suffix("Show [1080p]") is None
+    # writing a suffix is opt-in: only the enabled option changes a name
+    assert kometa.folder_with_id("Heat (1995)", {"tmdb": "949"}, "movie") == "Heat (1995)"
+    assert kometa.folder_with_id("Heat (1995)", {"tmdb": "949"}, "movie", True) == "Heat (1995) [tmdb-949]"
+    assert kometa.folder_with_id("Show (2015)", {"tmdb": "1", "tvdb": "280619"}, "show", True) == "Show (2015) [tvdb-280619]"
+    assert kometa.folder_with_id("Heat (1995)", {"tmdb": 949, "imdb": "tt0113277"}, "movie", True) == "Heat (1995) [tmdb-949]"
+    assert kometa.folder_with_id("Heat (1995)", {"imdb": "0113277"}, "movie", True) == "Heat (1995) [imdb-tt0113277]"
+    assert kometa.folder_with_id("Show (2015) {tvdb-280619}", {"tvdb": "280619"}, "show", True) == "Show (2015) {tvdb-280619}"   # never twice
+    assert kometa.folder_with_id("Heat (1995)", {}, "movie", True) == "Heat (1995)"
+
+
+def test_index_resolves_exact_name_then_provider_id(tmp_path):
+    (tmp_path / "Heat (1995)").mkdir()
+    (tmp_path / "The Expanse (2015) {tvdb-280619}").mkdir()
+    index = kometa.AssetIndex(tmp_path, True, 3)
+    assert index.resolve("Heat (1995)", {"tmdb": "949"}) == "Heat (1995)"                 # exact media folder name wins
+    assert index.resolve("The Expanse (2015)", {"tvdb": "280619"}) == "The Expanse (2015) {tvdb-280619}"
+    assert index.resolve("Unknown (2020)", {"tmdb": "1"}) == ""
+    assert index.resolve("", {"tmdb": "1"}) == ""
+
+
+def test_index_learns_a_new_id_folder_without_a_rescan(tmp_path):
+    index = kometa.AssetIndex(tmp_path, True, 3)
+    target = kometa.asset_target(tmp_path, "Heat (1995) [tmdb-949]", None, True, ".jpg")
+    target.parent.mkdir()
+    target.write_bytes(b"x")
+    assert index.resolve("Heat (1995)", {"tmdb": "949"}) == ""        # nothing indexed yet
+    index.note_written("Heat (1995) [tmdb-949]", target)              # what write_assets does after saving
+    assert index.resolve("Heat (1995)", {"tmdb": "949"}) == "Heat (1995) [tmdb-949]"
+    assert index.slots("Heat (1995) [tmdb-949]")["poster"] == target
+
+
+def test_index_reads_flat_id_stems(tmp_path):
+    (tmp_path / "Heat (1995) [tmdb-949].jpg").write_bytes(b"x")
+    index = kometa.AssetIndex(tmp_path, False, 3)
+    assert index.resolve("Heat (1995)", {"tmdb": "949"}) == "Heat (1995) [tmdb-949]"
+    assert index.slots("Heat (1995) [tmdb-949]")["poster"].name == "Heat (1995) [tmdb-949].jpg"
+
+
 def test_guess_slot():
     assert kometa.guess_slot("Show - Season 2.jpg") == ("season", 2)
     assert kometa.guess_slot("Season01.jpg") == ("season", 1)
