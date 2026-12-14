@@ -1,0 +1,43 @@
+name: Docker Publish Main
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  packages: write
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt pytest
+      - run: python -m pytest -q tests
+
+  e2e:
+    # opens the main pages in a real browser (phone / tablet / desktop, German and English): JavaScript errors, server errors, sideways scrolling
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt playwright
+      - run: playwright install --with-deps chromium
+      - run: python tests/e2e/smoke.py
+
+  call-reusable-workflow:
+    needs: [test, e2e]
+    uses: JourneyDocker/github-workflows/.github/workflows/docker-publish.yml@main
+    with:
+      tag: main
+      platforms: linux/amd64
+      registry: github
+    secrets: inherit
